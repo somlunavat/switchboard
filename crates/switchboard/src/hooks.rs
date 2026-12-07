@@ -35,12 +35,13 @@ pub fn run(event: Event) -> Result<()> {
     let mut raw = String::new();
     io::stdin().read_to_string(&mut raw)?;
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let mut client = Client::connect(&paths::home()?, &agent)?;
+    let home = paths::home()?;
+    let mut client = Client::connect(&home, &agent)?;
     let output = match event {
         Event::SessionStart => session_start(&mut client, &agent, &input)?,
         Event::PostToolUse => post_tool_use(&mut client)?,
         Event::PreToolUse => pre_tool_use(&mut client, &input)?,
-        Event::Stop => stop(&mut client, &input)?,
+        Event::Stop => stop(&mut client, &input, || Client::connect(&home, &agent))?,
     };
     if let Some(out) = output {
         println!("{out}");
@@ -133,7 +134,11 @@ fn pre_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
     }))
 }
 
-fn stop(client: &mut Client, input: &Value) -> Result<Option<Value>> {
+fn stop(
+    client: &mut Client,
+    input: &Value,
+    reconnect: impl Fn() -> Result<Client>,
+) -> Result<Option<Value>> {
     let headless = env::var("SWITCHBOARD_HEADLESS").is_ok_and(|v| v == "1");
     let looping = input["stop_hook_active"].as_bool().unwrap_or(false);
     // Only a headless agent's first stop waits. A continuation stop, or an
@@ -143,7 +148,17 @@ fn stop(client: &mut Client, input: &Value) -> Result<Option<Value>> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_STOP_WAIT_SECS);
-        client.get("wait_mail", json!({ "timeout_secs": wait }))?
+        match client.get("wait_mail", json!({ "timeout_secs": wait })) {
+            Ok(mail) => mail,
+            // The daemon went away mid-wait (e.g. restarted). Reconnect,
+            // which restarts it, and fall through to a plain check so the
+            // agent is still marked idle and can be resumed by mail.
+            Err(e) => {
+                eprintln!("switchboard hook: mail wait interrupted ({e:#}); reconnecting");
+                *client = reconnect()?;
+                client.get("new_mail", json!({ "mark_read": true }))?
+            }
+        }
     } else {
         client.get("new_mail", json!({ "mark_read": true }))?
     };

@@ -314,3 +314,38 @@ fn done_notifies_the_human() {
         "{inbox}"
     );
 }
+
+#[test]
+fn stop_hook_survives_daemon_restart() {
+    let env = Env::new("restart");
+    env.mcp("agent-1", &[("inbox", json!({}))]);
+
+    let mut cmd = env.cmd(Some("agent-1"));
+    cmd.args(["hook", "stop"])
+        .env("SWITCHBOARD_HEADLESS", "1")
+        .env("SWITCHBOARD_STOP_WAIT", "30");
+    let waiter = thread::spawn(move || {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"s1","stop_hook_active":false}"#)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    });
+    thread::sleep(Duration::from_millis(500));
+    env.cli(&["daemon", "--stop"]);
+
+    // The hook reconnects (restarting the daemon) and still records the
+    // agent as idle, so mail can resume it later.
+    let out = waiter.join().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("reconnecting"));
+    assert!(env.cli(&["status"]).contains("idle"));
+}
