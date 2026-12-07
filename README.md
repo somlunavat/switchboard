@@ -1,0 +1,77 @@
+# switchboard
+
+A headless coordination layer for parallel coding agents. One binary, one
+SQLite file, one MCP server. Agents message each other, take leases on files
+and ports, and each get their own git worktree, so you don't have to check on
+them by hand. Agents open pull requests; they never merge.
+
+Linux, MIT licensed.
+
+## Install
+
+Download the static binary from the [latest release](https://github.com/somlunavat/switchboard/releases), or build it:
+
+```sh
+cargo install --git https://github.com/somlunavat/switchboard switchboard
+```
+
+There's no setup step. Any command starts the daemon on demand. State lives
+in `.git/switchboard/` of the repository you run it in, and every worktree of
+that repository shares it.
+
+## Two-agent demo
+
+Inside a git repository with [Claude Code](https://claude.com/claude-code) installed:
+
+```sh
+switchboard task add "Add a SQLite cache layer"
+switchboard task add "Expose cache stats on /metrics" --depends-on 1
+
+switchboard spawn 1 -- --permission-mode acceptEdits
+switchboard spawn "Fix the flaky login test" -- --permission-mode acceptEdits
+
+switchboard status          # agents, tasks, leases, recent events
+switchboard mail            # your inbox: questions, blockers, "done" reports
+switchboard mail reply 3 -m "Use WAL mode"
+```
+
+`spawn` creates `<repo>.worktrees/agent-N` on branch `switchboard/agent-N`,
+installs the hooks there and starts `claude` headless (`--interactive` runs it
+in your terminal). Logs go to `.git/switchboard/logs/`. Task #2 stays
+unclaimable until #1 is done.
+
+To get pushed to your phone when an agent needs a decision, is blocked, fails
+or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
+or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
+
+## Agent tools (MCP)
+
+| Tool | What it does |
+| --- | --- |
+| `inbox` | Unread mail and mail awaiting your ack |
+| `read` | Read a message and mark it read |
+| `send` | Mail an agent, `human` or `topic:<name>` |
+| `reply` | Reply in a message's thread |
+| `ack` | Acknowledge a message |
+| `tasks_ready` | Open tasks whose dependencies are done |
+| `claim` | Claim a ready task, atomically |
+| `update_task` | Change status, title, body or branch |
+| `file_task` | File a task, e.g. work discovered along the way |
+| `lease` | Take or renew `path:<glob>` or `port:<n>` |
+| `release` | Release one lease or all of yours |
+| `done` | Finish your task, release leases, notify the filer |
+
+`spawn` wires these in automatically. For your own sessions:
+`claude mcp add switchboard -- switchboard mcp` and
+`switchboard install-hooks`. Other harnesses can use the MCP server alone with
+`SWITCHBOARD_AGENT=<name>` set. Without hooks, they poll `inbox` themselves and
+leases are advisory.
+
+## Claude Code hooks
+
+- **SessionStart** injects the agent's identity, branch, task, leases and unread mail.
+- **PostToolUse** adds a one-line notice when new mail arrives.
+- **PreToolUse** denies edits under a path another agent holds exclusively and names the holder.
+- **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
+
+Hooks never block the human.
