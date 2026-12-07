@@ -254,7 +254,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Mail { cmd } => {
             let mut c = connect()?;
             match cmd.unwrap_or(MailCmd::Inbox) {
-                MailCmd::Inbox => cli::print_inbox(&c.get::<Vec<_>>("inbox", Value::Null)?),
+                MailCmd::Inbox => {
+                    cli::print_inbox(&c.get::<Vec<_>>("inbox", json!({ "mark_read": true }))?)
+                }
                 MailCmd::Read { id } => cli::print_message(&c.get("read", json!({ "id": id }))?),
                 MailCmd::Send {
                     to,

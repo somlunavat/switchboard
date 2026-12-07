@@ -314,7 +314,7 @@ pub struct SessionArgs {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NewMailArgs {
+pub struct MarkReadArgs {
     #[serde(default)]
     pub mark_read: bool,
 }

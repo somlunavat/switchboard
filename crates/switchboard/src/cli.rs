@@ -69,6 +69,7 @@ pub fn print_task(t: &Task) {
 pub fn print_inbox(mail: &[InboxEntry]) {
     if mail.is_empty() {
         println!("inbox empty");
+        return;
     }
     let now = now();
     for m in mail {
@@ -89,6 +90,12 @@ pub fn print_inbox(mail: &[InboxEntry]) {
         if !m.preview.is_empty() {
             println!("       {}", m.preview);
         }
+    }
+    if mail.iter().any(|m| m.preview.ends_with('…')) {
+        println!("\nswitchboard mail read <id> shows a message in full");
+    }
+    if mail.iter().any(|m| m.ack_required) {
+        println!("ack-required mail stays here until: switchboard mail ack <id>");
     }
 }
 

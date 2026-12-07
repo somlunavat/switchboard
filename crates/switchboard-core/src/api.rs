@@ -71,7 +71,7 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
     store.touch_agent(agent)?;
     match op {
         // agent tools
-        "inbox" => to(store.inbox(agent)?),
+        "inbox" => to(store.inbox(agent, args::<MarkReadArgs>(a)?.mark_read)?),
         "read" => to(store.read(agent, args::<IdArgs>(a)?.id)?),
         "send" => to(store.send(agent, args(a)?)?),
         "reply" => to(store.reply(agent, args(a)?)?),
@@ -104,7 +104,7 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
 
         // hooks
         "session_context" => to(store.session_context(agent, args(a)?)?),
-        "new_mail" => to(store.new_mail(agent, args::<NewMailArgs>(a)?.mark_read)?),
+        "new_mail" => to(store.new_mail(agent, args::<MarkReadArgs>(a)?.mark_read)?),
         "check_edit" => to(store.check_edit(agent, &args::<PathArgs>(a)?.path)?),
         "set_status" if agent != HUMAN => to(store.set_agent_status(agent, args(a)?)?),
 

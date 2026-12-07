@@ -100,6 +100,20 @@ fn inbox() {
         1
     );
 
+    // Callers that show mail in full (the human CLI) can mark it read on
+    // listing; unacked mail still stays.
+    let ack = db.ok(
+        "a2",
+        "send",
+        json!({"to": "a1", "subject": "sign off", "ack_required": true}),
+    );
+    let shown = db.ok("a1", "inbox", json!({"mark_read": true}));
+    assert_eq!(shown.as_array().unwrap().len(), 2);
+    assert_eq!(
+        ids(&db.ok("a1", "inbox", Value::Null)),
+        vec![ack["id"].as_i64().unwrap()]
+    );
+
     // Senders don't get their own topic mail.
     assert!(
         db.ok("a2", "inbox", Value::Null)

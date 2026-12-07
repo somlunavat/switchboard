@@ -232,13 +232,15 @@ impl Store {
         Ok(msg)
     }
 
-    /// Unread mail plus read mail still waiting for an ack. Marks it delivered.
-    pub fn inbox(&mut self, agent: &str) -> Result<Vec<InboxEntry>> {
+    /// Unread mail plus read mail still waiting for an ack. Marks it
+    /// delivered, or read when the caller shows it in full (the human CLI).
+    /// Unacked mail stays listed either way.
+    pub fn inbox(&mut self, agent: &str, mark_read: bool) -> Result<Vec<InboxEntry>> {
         let now = self.now();
         let tx = self.conn.transaction()?;
         let entries = inbox_query(&tx, agent)?;
         for e in &entries {
-            receipt(&tx, now, e.id, agent, false, false)?;
+            receipt(&tx, now, e.id, agent, mark_read, false)?;
         }
         tx.commit()?;
         Ok(entries)
@@ -622,7 +624,7 @@ impl Store {
             agent: find_agent(&self.conn, agent)?,
             tasks: claimed_by(&self.conn, agent)?,
             leases: self.leases(Some(agent))?,
-            unread: self.inbox(agent)?,
+            unread: self.inbox(agent, false)?,
         })
     }
 
