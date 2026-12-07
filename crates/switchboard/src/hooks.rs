@@ -1,0 +1,288 @@
+//! Claude Code hook handlers: `switchboard hook <event>` reads the hook's JSON on
+//! stdin and prints the hook response on stdout.
+//!
+//! Hooks act only for sessions started as an agent (`SWITCHBOARD_AGENT` set).
+//! A human's own sessions pass straight through: leases never block a human.
+
+use std::env;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::Result;
+use clap::ValueEnum;
+use serde_json::{Value, json};
+use switchboard_core::model::{InboxEntry, Lease, Message, SessionContext};
+use switchboard_core::{MAX_BODY_CHARS, utc_hhmm};
+
+use crate::client::Client;
+use crate::paths;
+
+/// Default Stop-hook wait for headless agents; the hook timeout is 600s.
+const DEFAULT_STOP_WAIT_SECS: u64 = 540;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Event {
+    SessionStart,
+    PostToolUse,
+    PreToolUse,
+    Stop,
+}
+
+pub fn run(event: Event) -> Result<()> {
+    let Some(agent) = env::var("SWITCHBOARD_AGENT").ok().filter(|a| !a.is_empty()) else {
+        return Ok(());
+    };
+    let mut raw = String::new();
+    io::stdin().read_to_string(&mut raw)?;
+    let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut client = Client::connect(&paths::home()?, &agent)?;
+    let output = match event {
+        Event::SessionStart => session_start(&mut client, &agent, &input)?,
+        Event::PostToolUse => post_tool_use(&mut client)?,
+        Event::PreToolUse => pre_tool_use(&mut client, &input)?,
+        Event::Stop => stop(&mut client, &input)?,
+    };
+    if let Some(out) = output {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+fn context(event: &str, text: String) -> Value {
+    json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
+}
+
+fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Option<Value>> {
+    let ctx: SessionContext = client.get(
+        "session_context",
+        json!({ "session_id": input["session_id"].as_str() }),
+    )?;
+    let mut lines = vec![format!(
+        "You are agent `{agent}`, coordinated by switchboard. Use the switchboard MCP tools \
+         (inbox, read, send, reply, ack, tasks_ready, claim, update_task, file_task, \
+         lease, release, done) to talk to other agents and the human. \
+         Open pull requests; never merge them."
+    )];
+    if let Some(a) = &ctx.agent
+        && let (Some(branch), Some(wt)) = (&a.branch, &a.worktree_path)
+    {
+        lines.push(format!("Branch: {branch} (worktree {wt})"));
+    }
+    for t in &ctx.tasks {
+        lines.push(format!("Your task #{}: {}", t.id, t.title));
+        if !t.body.is_empty() {
+            lines.push(t.body.clone());
+        }
+    }
+    if ctx.tasks.is_empty() {
+        lines.push("You hold no task; call `tasks_ready` and `claim` one.".into());
+    }
+    if !ctx.leases.is_empty() {
+        lines.push(format!("Leases you hold: {}", lease_list(&ctx.leases)));
+    }
+    if !ctx.unread.is_empty() {
+        lines.push(format!("Unread mail: {}", mail_list(&ctx.unread)));
+    }
+    Ok(Some(context("SessionStart", lines.join("\n"))))
+}
+
+fn post_tool_use(client: &mut Client) -> Result<Option<Value>> {
+    let mail: Vec<Message> = client.get("new_mail", json!({ "mark_read": false }))?;
+    if mail.is_empty() {
+        return Ok(None);
+    }
+    let summary = mail
+        .iter()
+        .map(|m| {
+            format!(
+                "#{} from {} [{}] \"{}\"",
+                m.id, m.from_agent, m.kind, m.subject
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some(context(
+        "PostToolUse",
+        format!("switchboard: new mail: {summary}. Call `read` to open it."),
+    )))
+}
+
+fn pre_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
+    let tool_input = &input["tool_input"];
+    let Some(file) = tool_input["file_path"]
+        .as_str()
+        .or_else(|| tool_input["notebook_path"].as_str())
+    else {
+        return Ok(None);
+    };
+    let cwd = input["cwd"].as_str().map(PathBuf::from);
+    let Some(rel) = repo_relative(Path::new(file), cwd.as_deref()) else {
+        return Ok(None);
+    };
+    let lease: Option<Lease> = client.get("check_edit", json!({ "path": rel }))?;
+    Ok(lease.map(|l| {
+        json!({ "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": format!(
+                "`{rel}` is leased exclusively by `{}` ({}) until {}. \
+                 Message them with `send`, or work on something else.",
+                l.holder, l.resource, utc_hhmm(l.expires_at)
+            ),
+        }})
+    }))
+}
+
+fn stop(client: &mut Client, input: &Value) -> Result<Option<Value>> {
+    let headless = env::var("SWITCHBOARD_HEADLESS").is_ok_and(|v| v == "1");
+    let looping = input["stop_hook_active"].as_bool().unwrap_or(false);
+    // Only a headless agent's first stop waits. A continuation stop, or an
+    // interactive session, just picks up mail that is already there.
+    let mail: Vec<Message> = if headless && !looping {
+        let wait = env::var("SWITCHBOARD_STOP_WAIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_STOP_WAIT_SECS);
+        client.get("wait_mail", json!({ "timeout_secs": wait }))?
+    } else {
+        client.get("new_mail", json!({ "mark_read": true }))?
+    };
+    if !mail.is_empty() {
+        return Ok(Some(
+            json!({ "decision": "block", "reason": format_mail(&mail) }),
+        ));
+    }
+    if headless {
+        // The session ends now; the daemon resumes it when mail arrives.
+        client.call(
+            "set_status",
+            json!({ "status": "idle", "session_id": input["session_id"].as_str() }),
+        )?;
+    }
+    Ok(None)
+}
+
+/// Mail in full for the Stop hook's reason, within the hook output cap.
+fn format_mail(mail: &[Message]) -> String {
+    let budget = MAX_BODY_CHARS - 500;
+    let mut out = String::from("switchboard: new mail arrived. Handle it before you stop.\n");
+    for (i, m) in mail.iter().enumerate() {
+        let mut block = format!(
+            "\n#{} from {} [{}] \"{}\"\n{}\n",
+            m.id, m.from_agent, m.kind, m.subject, m.body
+        );
+        if !m.refs.is_null() {
+            block.push_str(&format!("refs: {}\n", m.refs));
+        }
+        if m.ack_required {
+            block.push_str(&format!("(ack required: call `ack` with id {})\n", m.id));
+        }
+        if out.chars().count() + block.chars().count() > budget {
+            let rest: Vec<String> = mail[i..].iter().map(|m| format!("#{}", m.id)).collect();
+            out.push_str(&format!(
+                "\nMore mail: {}. Call `read` for each.\n",
+                rest.join(", ")
+            ));
+            break;
+        }
+        out.push_str(&block);
+    }
+    out
+}
+
+fn lease_list(leases: &[Lease]) -> String {
+    leases
+        .iter()
+        .map(|l| {
+            format!(
+                "{} ({}, until {})",
+                l.resource,
+                if l.exclusive { "exclusive" } else { "shared" },
+                utc_hhmm(l.expires_at)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn mail_list(mail: &[InboxEntry]) -> String {
+    mail.iter()
+        .map(|m| format!("#{} from {} [{}] \"{}\"", m.id, m.from, m.kind, m.subject))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `file` relative to the agent's checkout root, or `None` if outside it.
+fn repo_relative(file: &Path, cwd: Option<&Path>) -> Option<String> {
+    let root = env::var_os("SWITCHBOARD_WORKTREE")
+        .or_else(|| env::var_os("CLAUDE_PROJECT_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| cwd.map(Path::to_path_buf))?;
+    let abs = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        cwd.unwrap_or(&root).join(file)
+    };
+    let rel = lexical_normalize(&abs)
+        .strip_prefix(lexical_normalize(&root))
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    (!rel.is_empty()).then_some(rel)
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths() {
+        let root = Path::new("/w/agent-1");
+        // SAFETY: tests in this module don't read env concurrently with writes
+        // elsewhere; SWITCHBOARD_WORKTREE is only read here.
+        unsafe { env::set_var("SWITCHBOARD_WORKTREE", root) };
+        assert_eq!(
+            repo_relative(Path::new("/w/agent-1/src/x.rs"), None).as_deref(),
+            Some("src/x.rs")
+        );
+        assert_eq!(
+            repo_relative(Path::new("../agent-1/src/../lib.rs"), Some(root)).as_deref(),
+            Some("lib.rs")
+        );
+        assert_eq!(repo_relative(Path::new("/elsewhere/x.rs"), None), None);
+    }
+
+    #[test]
+    fn stop_reason_respects_cap() {
+        let m = |id| Message {
+            id,
+            created_at: 0,
+            thread_id: id,
+            from_agent: "a".into(),
+            to_agent: "b".into(),
+            kind: switchboard_core::model::Kind::Info,
+            subject: "s".into(),
+            body: "x".repeat(4000),
+            refs: Value::Null,
+            ack_required: true,
+        };
+        let out = format_mail(&[m(1), m(2), m(3)]);
+        assert!(out.chars().count() <= MAX_BODY_CHARS);
+        assert!(out.contains("More mail: #3"));
+        assert!(out.contains("call `ack` with id 1"));
+    }
+}

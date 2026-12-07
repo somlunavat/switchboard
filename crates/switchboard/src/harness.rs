@@ -1,0 +1,276 @@
+//! Harness adapters. Everything harness-specific lives behind [`Harness`],
+//! so adding one never touches the store or the daemon.
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use switchboard_core::model::Agent;
+
+use crate::paths;
+
+/// How to run an agent session.
+pub struct Launch<'a> {
+    pub home: &'a Path,
+    pub agent: &'a Agent,
+    pub prompt: &'a str,
+    /// Extra harness arguments, kept across resumes.
+    pub args: &'a [String],
+    /// Run attached to this terminal instead of headless in the background.
+    pub interactive: bool,
+}
+
+pub trait Harness {
+    fn name(&self) -> &'static str;
+    /// Start a new session. Interactive launches replace this process.
+    fn launch(&self, l: &Launch) -> Result<()>;
+    /// Continue a saved session headless, with `l.prompt` as the next turn.
+    fn resume(&self, l: &Launch, session_id: &str) -> Result<()>;
+    /// Install whatever makes the harness talk to switchboard in `dir`.
+    fn install_hooks(&self, dir: &Path) -> Result<()>;
+}
+
+pub fn get(name: &str) -> Result<Box<dyn Harness>> {
+    match name {
+        "claude-code" | "claude" => Ok(Box::new(ClaudeCode)),
+        other => bail!(
+            "no harness adapter `{other}`; available: claude-code. Other harnesses can use `switchboard mcp` directly"
+        ),
+    }
+}
+
+/// Resume an idle agent's session because mail arrived.
+pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<()> {
+    let session = agent
+        .session_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("agent `{}` has no saved session", agent.name))?;
+    let args = load_args(home, &agent.name);
+    get(&agent.harness)?.resume(
+        &Launch {
+            home,
+            agent,
+            prompt,
+            args: &args,
+            interactive: false,
+        },
+        session,
+    )
+}
+
+/// Environment for an agent's harness process.
+pub fn agent_env(home: &Path, agent: &Agent, headless: bool) -> Vec<(String, String)> {
+    let mut env_vars = vec![
+        ("SWITCHBOARD_AGENT".into(), agent.name.clone()),
+        ("SWITCHBOARD_HOME".into(), home.display().to_string()),
+        (
+            "CARGO_TARGET_DIR".into(),
+            home.join("target").join(&agent.name).display().to_string(),
+        ),
+    ];
+    if let Some(wt) = &agent.worktree_path {
+        env_vars.push(("SWITCHBOARD_WORKTREE".into(), wt.clone()));
+    }
+    if headless {
+        env_vars.push(("SWITCHBOARD_HEADLESS".into(), "1".into()));
+    }
+    // Per-agent target dirs lose cargo's incremental reuse; sccache restores
+    // sharing across them. pnpm and uv already share their global caches.
+    if env::var_os("RUSTC_WRAPPER").is_none() && on_path("sccache") {
+        env_vars.push(("RUSTC_WRAPPER".into(), "sccache".into()));
+    }
+    env_vars
+}
+
+fn args_file(home: &Path, agent: &str) -> PathBuf {
+    home.join("agents").join(format!("{agent}.json"))
+}
+
+pub fn save_args(home: &Path, agent: &str, args: &[String]) -> Result<()> {
+    let path = args_file(home, agent);
+    fs::create_dir_all(path.parent().expect("has parent"))?;
+    fs::write(path, serde_json::to_vec(args)?)?;
+    Ok(())
+}
+
+fn load_args(home: &Path, agent: &str) -> Vec<String> {
+    fs::read(args_file(home, agent))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn log_path(home: &Path, agent: &str) -> PathBuf {
+    home.join("logs").join(format!("{agent}.log"))
+}
+
+fn on_path(bin: &str) -> bool {
+    env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d.join(bin).is_file()))
+}
+
+fn exe() -> Result<String> {
+    Ok(env::current_exe()?.display().to_string())
+}
+
+/// Run `cmd` detached from this process, output appended to the agent's log.
+fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<()> {
+    let log = log_path(home, agent);
+    fs::create_dir_all(log.parent().expect("has parent"))?;
+    let out = OpenOptions::new().create(true).append(true).open(&log)?;
+    cmd.stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("failed to start {:?}", cmd.get_program()))?;
+    Ok(())
+}
+
+// ---- Claude Code -------------------------------------------------------------
+
+pub struct ClaudeCode;
+
+const HOOK_EVENTS: &[(&str, Option<&str>, &str, Option<u64>)] = &[
+    ("SessionStart", None, "session-start", None),
+    ("PostToolUse", Some("*"), "post-tool-use", None),
+    (
+        "PreToolUse",
+        Some("Edit|Write|MultiEdit|NotebookEdit"),
+        "pre-tool-use",
+        None,
+    ),
+    // Must outlast the Stop hook's mail wait (SWITCHBOARD_STOP_WAIT, default 540s).
+    ("Stop", None, "stop", Some(600)),
+];
+
+impl ClaudeCode {
+    fn command(&self, l: &Launch) -> Result<Command> {
+        let wt = l
+            .agent
+            .worktree_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("agent `{}` has no worktree", l.agent.name))?;
+        let env_vars = agent_env(l.home, l.agent, !l.interactive);
+        let mcp = json!({ "mcpServers": { "switchboard": {
+            "command": exe()?,
+            "args": ["mcp"],
+            "env": env_vars.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        }}});
+        let mut cmd =
+            Command::new(env::var("SWITCHBOARD_CLAUDE_BIN").unwrap_or_else(|_| "claude".into()));
+        cmd.current_dir(wt)
+            .envs(env_vars)
+            .args(["--mcp-config", &mcp.to_string()])
+            .args(["--allowedTools", "mcp__switchboard"])
+            .args(l.args);
+        Ok(cmd)
+    }
+}
+
+impl Harness for ClaudeCode {
+    fn name(&self) -> &'static str {
+        "claude-code"
+    }
+
+    fn launch(&self, l: &Launch) -> Result<()> {
+        let mut cmd = self.command(l)?;
+        if l.interactive {
+            cmd.arg(l.prompt);
+            return Err(cmd.exec()).context("failed to exec claude");
+        }
+        cmd.args(["-p", l.prompt]);
+        spawn_detached(cmd, l.home, &l.agent.name)
+    }
+
+    fn resume(&self, l: &Launch, session_id: &str) -> Result<()> {
+        let mut cmd = self.command(l)?;
+        cmd.args(["--resume", session_id, "-p", l.prompt]);
+        spawn_detached(cmd, l.home, &l.agent.name)
+    }
+
+    /// Merge switchboard's hooks into `.claude/settings.local.json`, replacing any
+    /// earlier switchboard entries and keeping everything else.
+    fn install_hooks(&self, dir: &Path) -> Result<()> {
+        let path = dir.join(".claude").join("settings.local.json");
+        let mut settings: Value = match fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .with_context(|| format!("{} is not valid JSON", path.display()))?,
+            Err(_) => json!({}),
+        };
+        let exe = shell_quote(&exe()?);
+        let obj = settings
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("{} must hold a JSON object", path.display()))?;
+        let hooks = obj
+            .entry("hooks")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("`hooks` in {} must be an object", path.display()))?;
+        for (event, matcher, arg, timeout) in HOOK_EVENTS {
+            let list = hooks.entry(*event).or_insert_with(|| json!([]));
+            let Some(list) = list.as_array_mut() else {
+                bail!("`hooks.{event}` in {} must be an array", path.display());
+            };
+            list.retain(|entry| !is_switchboard_entry(entry));
+            let mut hook = json!({ "type": "command", "command": format!("{exe} hook {arg}") });
+            if let Some(t) = timeout {
+                hook["timeout"] = json!(t);
+            }
+            let mut entry = json!({ "hooks": [hook] });
+            if let Some(m) = matcher {
+                entry["matcher"] = json!(m);
+            }
+            list.push(entry);
+        }
+        fs::create_dir_all(path.parent().expect("has parent"))?;
+        fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
+        exclude_from_git(dir, ".claude/settings.local.json");
+        Ok(())
+    }
+}
+
+fn is_switchboard_entry(entry: &Value) -> bool {
+    entry["hooks"].as_array().is_some_and(|hs| {
+        hs.iter().any(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("switchboard") && c.contains(" hook "))
+        })
+    })
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// Keep machine-local files out of commits via the shared `info/exclude`.
+fn exclude_from_git(dir: &Path, pattern: &str) {
+    let Ok(common) = paths::git(
+        Some(dir),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return;
+    };
+    let file = Path::new(&common).join("info").join("exclude");
+    let current = fs::read_to_string(&file).unwrap_or_default();
+    if current.lines().any(|l| l.trim() == pattern) {
+        return;
+    }
+    let sep = if current.is_empty() || current.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let _ = fs::create_dir_all(file.parent().expect("has parent"));
+    let _ = fs::write(&file, format!("{current}{sep}{pattern}\n"));
+}
