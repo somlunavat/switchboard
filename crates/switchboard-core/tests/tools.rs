@@ -456,3 +456,29 @@ fn every_agent_tool_dispatches() {
         }
     }
 }
+
+#[test]
+fn failed_agent_frees_its_work() {
+    let mut db = Db::new("fail");
+    let t = db.ok("human", "file_task", json!({"title": "long job"}));
+    db.ok("a1", "claim", json!({"id": t["id"]}));
+    db.ok("a1", "lease", json!({"resource": "path:src/**"}));
+    db.store.set_agent_pid("a1", Some(4242)).unwrap();
+    db.store.take_new_messages();
+
+    // A stale pid (the agent was resumed since) is not a failure.
+    assert!(!db.store.fail_agent("a1", 1111, "").unwrap());
+    assert!(db.store.fail_agent("a1", 4242, "Log: /x.log").unwrap());
+    assert!(!db.store.fail_agent("a1", 4242, "").unwrap(), "only once");
+
+    assert_eq!(db.store.agent("a1").unwrap().status.as_str(), "failed");
+    assert_eq!(
+        db.ok("human", "task_show", json!({"id": t["id"]}))["status"],
+        "open"
+    );
+    db.ok("a2", "lease", json!({"resource": "path:src/lib.rs"}));
+    let mail = db.store.take_new_messages();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(mail[0].kind.as_str(), "failed");
+    assert!(mail[0].body.contains("Reopened: #1 long job") && mail[0].body.contains("/x.log"));
+}
