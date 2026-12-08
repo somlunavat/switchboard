@@ -74,6 +74,11 @@ enum Cmd {
         /// Run attached to this terminal instead of headless in the background.
         #[arg(long, short)]
         interactive: bool,
+        /// What the agent may do without asking: auto (edit, git, the
+        /// project's test tools, gh when PRs are possible), none, edit,
+        /// git, gh, test. Comma-separated.
+        #[arg(long, value_delimiter = ',', default_value = "auto")]
+        allow: Vec<String>,
         /// Extra arguments for the harness, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -213,6 +218,7 @@ fn run(cli: Cli) -> Result<()> {
             base,
             harness,
             interactive,
+            allow,
             args,
         } => spawn::run(
             &home,
@@ -222,6 +228,7 @@ fn run(cli: Cli) -> Result<()> {
                 base,
                 harness,
                 interactive,
+                allow,
                 args,
             },
         ),

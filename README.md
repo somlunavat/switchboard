@@ -27,8 +27,8 @@ Inside a git repository with [Claude Code](https://claude.com/claude-code) insta
 switchboard task add "Add a SQLite cache layer"
 switchboard task add "Expose cache stats on /metrics" --depends-on 1
 
-switchboard spawn 1 -- --permission-mode acceptEdits
-switchboard spawn "Fix the flaky login test" -- --permission-mode acceptEdits
+switchboard spawn 1
+switchboard spawn "Fix the flaky login test"
 
 switchboard status          # agents, tasks, leases, recent events
 switchboard mail            # your inbox: questions, blockers, "done" reports
@@ -39,6 +39,15 @@ switchboard mail reply 3 -m "Use WAL mode"
 installs the hooks there and starts `claude` headless (`--interactive` runs it
 in your terminal). Logs go to `.git/switchboard/logs/`. Task #2 stays
 unclaimable until #1 is done.
+
+Agents may, without asking, edit files in their worktree and run git and the
+project's build and test tools, which are detected from `Cargo.toml`,
+`package.json`, Python files, `go.mod` and `Makefile`. When the repo has a
+remote and `gh` is logged in, they may also use `gh`. Narrow or widen this
+with `--allow` (`edit`, `git`, `gh`, `test`, `none`). `gh pr merge` and force
+pushes are always denied. With a remote, agents open a pull request, or only
+push if `gh` is missing. Without a remote, they commit locally. Anything after
+`--` goes straight to the harness.
 
 To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
