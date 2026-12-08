@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -15,13 +16,16 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchboard_core::api::{Request, Response, dispatch};
-use switchboard_core::model::{AgentStatus, Message, SetStatusArgs};
+use switchboard_core::model::{Agent, AgentStatus, Message};
 use switchboard_core::{HUMAN, Result as CoreResult, Store};
 
 use crate::{harness, notify, paths};
 
 /// The Stop hook may wait at most this long in one request.
 const MAX_WAIT_SECS: u64 = 3600;
+
+/// How often the watchdog checks agents' processes.
+const DEFAULT_WATCHDOG_SECS: u64 = 15;
 
 struct Shared {
     home: PathBuf,
@@ -63,6 +67,20 @@ pub fn run(home: &Path) -> Result<()> {
         mail: Condvar::new(),
         notifier: notify::start(),
     });
+    let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_WATCHDOG_SECS)
+        .max(1);
+    {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(interval));
+                shared.check_processes();
+            }
+        });
+    }
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -80,7 +98,7 @@ pub fn run(home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn serve(shared: &Shared, stream: UnixStream) -> Result<()> {
+fn serve(shared: &Arc<Shared>, stream: UnixStream) -> Result<()> {
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     for line in reader.lines() {
@@ -119,16 +137,23 @@ impl Shared {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn handle(&self, req: Request) -> CoreResult<Value> {
+    fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Value> {
         if req.op == "wait_mail" {
             let a: WaitArgs = serde_json::from_value(req.args)?;
             return self.wait_mail(&req.agent, a.timeout_secs.min(MAX_WAIT_SECS));
         }
         let mut store = self.lock();
         let result = dispatch(&mut store, &req.agent, &req.op, req.args);
+        self.after_commit(store);
+        result
+    }
+
+    /// Deliver what a committed change produced: wake mail waiters, push
+    /// notifications and resume idle agents that got mail.
+    fn after_commit(self: &Arc<Self>, mut store: MutexGuard<'_, Store>) {
         let fresh = store.take_new_messages();
         if fresh.is_empty() {
-            return result;
+            return;
         }
         let resume = self.wake_idle(&mut store, &fresh);
         drop(store);
@@ -142,14 +167,56 @@ impl Shared {
             }
         }
         for (agent, prompt) in resume {
-            let home = self.home.clone();
-            thread::spawn(move || {
-                if let Err(e) = harness::resume(&home, &agent, &prompt) {
-                    eprintln!("switchboard: could not resume {}: {e:#}", agent.name);
-                }
-            });
+            let shared = self.clone();
+            thread::spawn(move || shared.resume(&agent, &prompt));
         }
-        result
+    }
+
+    /// Resume an idle agent's session and wait on it, so the finished
+    /// process is reaped rather than left as a zombie that looks alive.
+    fn resume(&self, agent: &Agent, prompt: &str) {
+        let mut child = match harness::resume(&self.home, agent, prompt) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("switchboard: could not resume {}: {e:#}", agent.name);
+                return;
+            }
+        };
+        let pid = i64::from(child.id());
+        if let Err(e) = self.lock().set_agent_pid(&agent.name, Some(pid)) {
+            eprintln!("switchboard: could not record pid for {}: {e}", agent.name);
+        }
+        let _ = child.wait();
+    }
+
+    /// Fail active agents whose harness process is gone.
+    fn check_processes(self: &Arc<Self>) {
+        let watched: Vec<(String, i64)> = match self.lock().agents() {
+            Ok(agents) => agents
+                .into_iter()
+                .filter(|a| a.status == AgentStatus::Active)
+                .filter_map(|a| Some((a.name, a.pid?)))
+                .collect(),
+            Err(e) => {
+                eprintln!("switchboard: watchdog could not list agents: {e}");
+                return;
+            }
+        };
+        for (name, pid) in watched {
+            if process_alive(pid) {
+                continue;
+            }
+            let note = format!("Log: {}", harness::log_path(&self.home, &name).display());
+            let mut store = self.lock();
+            match store.fail_agent(&name, pid, &note) {
+                Ok(true) => {
+                    eprintln!("switchboard: {name} (pid {pid}) died; marked failed");
+                    self.after_commit(store);
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
+            }
+        }
     }
 
     /// Block until `agent` has mail it has not seen, or the timeout passes.
@@ -177,11 +244,7 @@ impl Shared {
 
     /// Agents whose session ended while waiting (status `idle`) are resumed
     /// when direct mail arrives. Marks them active so each resumes once.
-    fn wake_idle(
-        &self,
-        store: &mut Store,
-        fresh: &[Message],
-    ) -> Vec<(switchboard_core::model::Agent, String)> {
+    fn wake_idle(&self, store: &mut Store, fresh: &[Message]) -> Vec<(Agent, String)> {
         let mut out = Vec::new();
         for msg in fresh {
             let Ok(agent) = store.agent(&msg.to_agent) else {
@@ -190,14 +253,7 @@ impl Shared {
             if agent.status != AgentStatus::Idle || agent.session_id.is_none() {
                 continue;
             }
-            let woke = store.set_agent_status(
-                &agent.name,
-                SetStatusArgs {
-                    status: AgentStatus::Active,
-                    session_id: None,
-                },
-            );
-            if woke.is_ok() {
+            if store.wake(&agent.name).is_ok() {
                 let prompt = format!(
                     "switchboard: new mail #{} from `{}`: \"{}\". Call `inbox` and handle it.",
                     msg.id, msg.from_agent, msg.subject
@@ -207,4 +263,15 @@ impl Shared {
         }
         out
     }
+}
+
+/// Whether `pid` is a live process. If the check itself can't run, assume
+/// alive: a missed failure is better than failing a working agent.
+fn process_alive(pid: i64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_or(true, |s| s.success())
 }

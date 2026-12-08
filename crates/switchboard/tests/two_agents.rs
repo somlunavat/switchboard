@@ -349,3 +349,69 @@ fn stop_hook_survives_daemon_restart() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("reconnecting"));
     assert!(env.cli(&["status"]).contains("idle"));
 }
+
+#[test]
+fn watchdog_fails_crashed_agent() {
+    let env = Env::new("watchdog");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    // A harness that runs briefly and dies without its Stop hook.
+    let fake = base.join("crashing-harness");
+    std::fs::write(&fake, "#!/bin/sh\nsleep 2\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    // This first command starts the daemon, which inherits the fast watchdog.
+    let out = env
+        .cmd(None)
+        .current_dir(&repo)
+        .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+        .env("SWITCHBOARD_WORKTREES", &worktrees)
+        .env("SWITCHBOARD_WATCHDOG_SECS", "1")
+        .args(["spawn", "crashy task"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    env.mcp("agent-1", &[("lease", json!({"resource": "path:src/**"}))]);
+    assert!(env.cli(&["status"]).contains("agent-1      active"));
+
+    let mut status = String::new();
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(250));
+        status = env.cli(&["status"]);
+        if status.contains("agent-1      failed") {
+            break;
+        }
+    }
+    assert!(status.contains("agent-1      failed"), "{status}");
+    assert!(env.cli(&["lease"]).contains("no active leases"));
+    assert!(
+        env.cli(&["task", "list"])
+            .contains("open -            crashy task")
+    );
+    let mail = env.cli(&["mail"]);
+    assert!(
+        mail.contains("[failed] agent-1 stopped unexpectedly"),
+        "{mail}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
