@@ -415,3 +415,113 @@ fn watchdog_fails_crashed_agent() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn reap_removes_merged_agents_only() {
+    let env = Env::new("reap");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let fake = base.join("quick-harness");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // agent-1's work is merged, agent-2's is not, agent-3 left a change.
+    for task in ["merged work", "unmerged work", "dirty work"] {
+        run(&["spawn", task]);
+    }
+    for (n, file) in [(1, "a.txt"), (2, "b.txt")] {
+        let wt = worktrees.join(format!("agent-{n}"));
+        std::fs::write(wt.join(file), "x").unwrap();
+        std::fs::create_dir_all(wt.join("__pycache__")).unwrap();
+        std::fs::write(wt.join("__pycache__/m.pyc"), "x").unwrap();
+        git(&wt, &["add", file]);
+        git(&wt, &["commit", "-q", "-m", file]);
+    }
+    std::fs::write(worktrees.join("agent-3/c.txt"), "x").unwrap();
+    git(&repo, &["merge", "-q", "--ff-only", "switchboard/agent-1"]);
+    // Agents still working are never touched.
+    let kept = run(&["reap", "agent-3"]);
+    assert!(kept.contains("kept   agent-3: still active"), "{kept}");
+    for (n, task) in [(1, 1), (2, 2), (3, 3)] {
+        let r = env.mcp(&format!("agent-{n}"), &[("done", json!({"task_id": task}))]);
+        assert!(!r[0].0, "{:?}", r[0].1);
+    }
+
+    let dry = run(&["reap", "--dry-run"]);
+    assert!(dry.contains("would reap agent-1 (merged)"), "{dry}");
+    assert!(
+        worktrees.join("agent-1").exists(),
+        "dry run changes nothing"
+    );
+
+    let out = run(&["reap"]);
+    assert!(
+        out.contains("reaped agent-1 (merged): worktree removed, branch deleted"),
+        "{out}"
+    );
+    assert!(
+        out.contains("kept   agent-2: switchboard/agent-2 is not merged into main"),
+        "{out}"
+    );
+    assert!(
+        out.contains("kept   agent-3: uncommitted changes in c.txt"),
+        "{out}"
+    );
+    assert!(!worktrees.join("agent-1").exists());
+    assert!(env.home.join("logs/archive/agent-1.log").exists());
+    let status = env.cli(&["status"]);
+    let agents = status.split("\ntasks").next().unwrap();
+    assert!(
+        !agents.contains("agent-1") && agents.contains("agent-2"),
+        "{status}"
+    );
+
+    // --force reaps, but never deletes an unmerged branch.
+    let out = run(&["reap", "agent-2", "--force"]);
+    assert!(
+        out.contains("reaped agent-2 (forced): worktree removed, unmerged branch kept"),
+        "{out}"
+    );
+    git(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/switchboard/agent-2",
+        ],
+    );
+    assert!(run(&["reap", "agent-2"]).contains("agent-2: not found (or already reaped)"));
+    let _ = std::fs::remove_dir_all(&base);
+}

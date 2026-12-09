@@ -53,6 +53,22 @@ To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
 or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
 
+## Cleaning up
+
+```sh
+switchboard reap --dry-run   # what would go
+switchboard reap             # every finished agent whose work is merged
+```
+
+An agent is finished when it is not active and holds no claimed task. `reap`
+removes its worktree and branch, archives its log under
+`.git/switchboard/logs/archive/`, and drops it from `status`. An agent counts as merged when its
+branch is an ancestor of the base branch, or when its pull request was merged,
+which covers squash merges. Agents with unmerged commits or uncommitted changes are
+kept, with the reason. Untracked caches such as `__pycache__` and
+`node_modules` don't count as changes. `--force` reaps them anyway, but an
+unmerged branch is always kept.
+
 ## Dashboard
 
 `switchboard ui` is a live view of the same state in your terminal: agents,
