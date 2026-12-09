@@ -402,7 +402,9 @@ fn watchdog_fails_crashed_agent() {
         }
     }
     assert!(status.contains("agent-1      failed"), "{status}");
-    assert!(env.cli(&["lease"]).contains("no active leases"));
+    assert!(env.cli(&["lock"]).contains("no locks held"));
+    // The old name still works.
+    assert!(env.cli(&["lease"]).contains("no locks held"));
     assert!(
         env.cli(&["task", "list"])
             .contains("open -            crashy task")
@@ -471,15 +473,15 @@ fn reap_removes_merged_agents_only() {
     std::fs::write(worktrees.join("agent-3/c.txt"), "x").unwrap();
     git(&repo, &["merge", "-q", "--ff-only", "switchboard/agent-1"]);
     // Agents still working are never touched.
-    let kept = run(&["reap", "agent-3"]);
+    let kept = run(&["clean", "agent-3"]);
     assert!(kept.contains("kept   agent-3: still active"), "{kept}");
     for (n, task) in [(1, 1), (2, 2), (3, 3)] {
         let r = env.mcp(&format!("agent-{n}"), &[("done", json!({"task_id": task}))]);
         assert!(!r[0].0, "{:?}", r[0].1);
     }
 
-    let dry = run(&["reap", "--dry-run"]);
-    assert!(dry.contains("would reap agent-1 (merged)"), "{dry}");
+    let dry = run(&["clean", "--dry-run"]);
+    assert!(dry.contains("would clean up agent-1 (merged)"), "{dry}");
     assert!(
         worktrees.join("agent-1").exists(),
         "dry run changes nothing"
@@ -487,7 +489,7 @@ fn reap_removes_merged_agents_only() {
 
     let out = run(&["reap"]);
     assert!(
-        out.contains("reaped agent-1 (merged): worktree removed, branch deleted"),
+        out.contains("cleaned up agent-1 (merged): worktree removed, branch deleted"),
         "{out}"
     );
     assert!(
@@ -508,9 +510,9 @@ fn reap_removes_merged_agents_only() {
     );
 
     // --force reaps, but never deletes an unmerged branch.
-    let out = run(&["reap", "agent-2", "--force"]);
+    let out = run(&["clean", "agent-2", "--force"]);
     assert!(
-        out.contains("reaped agent-2 (forced): worktree removed, unmerged branch kept"),
+        out.contains("cleaned up agent-2 (forced): worktree removed, unmerged branch kept"),
         "{out}"
     );
     git(
@@ -522,7 +524,7 @@ fn reap_removes_merged_agents_only() {
             "refs/heads/switchboard/agent-2",
         ],
     );
-    assert!(run(&["reap", "agent-2"]).contains("agent-2: not found (or already reaped)"));
+    assert!(run(&["reap", "agent-2"]).contains("agent-2: not found (or already cleaned up)"));
     let _ = std::fs::remove_dir_all(&base);
 }
 

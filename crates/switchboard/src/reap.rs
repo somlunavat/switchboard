@@ -1,4 +1,4 @@
-//! `switchboard reap`: clean up after finished agents.
+//! `switchboard clean` (formerly `reap`): clean up after finished agents.
 //!
 //! An agent is reaped when nothing of its work would be lost: its branch is
 //! merged into the base (by ancestry, or as a merged pull request for squash
@@ -59,7 +59,7 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
     for name in &o.agents {
         match status.agents.iter().find(|a| &a.name == name) {
             Some(a) => agents.push(a),
-            None => println!("{name}: not found (or already reaped)"),
+            None => println!("{name}: not found (or already cleaned up)"),
         }
     }
     if o.agents.is_empty() {
@@ -96,7 +96,7 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
         }
         if !reasons.is_empty() && !o.force {
             println!(
-                "kept   {}: {} (--force reaps anyway)",
+                "kept   {}: {} (--force cleans it up anyway)",
                 a.name,
                 reasons.join("; ")
             );
@@ -130,7 +130,11 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
         };
         println!(
             "{} {} ({why}): {}",
-            if o.dry_run { "would reap" } else { "reaped" },
+            if o.dry_run {
+                "would clean up"
+            } else {
+                "cleaned up"
+            },
             a.name,
             if done.is_empty() {
                 "nothing on disk".into()

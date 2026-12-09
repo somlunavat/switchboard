@@ -127,7 +127,7 @@ pub fn print_sent(m: &Message) {
 
 pub fn print_leases(leases: &[Lease]) {
     if leases.is_empty() {
-        println!("no active leases");
+        println!("no locks held");
     }
     for l in leases {
         println!(
@@ -161,7 +161,7 @@ pub fn print_status(s: &Status) {
     for t in &s.tasks {
         println!("  {}", task_line(t));
     }
-    println!("\nleases");
+    println!("\nlocks");
     if s.leases.is_empty() {
         println!("  none");
     }
