@@ -53,6 +53,20 @@ To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
 or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
 
+## Dashboard
+
+`switchboard ui` is a live view of the same state in your terminal: agents,
+open tasks, your inbox, leases and recent events, refreshed every second.
+
+```
+tab / 1-4   switch pane            n   file a task
+j k         move                   s   spawn an agent on the selected open task
+enter       agent, task or message r   reply to the selected message
+?           all keys               a   ack the selected message
+```
+
+It reattaches if the daemon restarts, but never starts one on its own.
+
 ## Agent tools (MCP)
 
 | Tool | What it does |
