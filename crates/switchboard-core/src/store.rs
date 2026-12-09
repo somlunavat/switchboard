@@ -228,6 +228,35 @@ impl Store {
         Ok(true)
     }
 
+    /// How many agents have failed while holding task `id`.
+    pub fn task_failures(&self, id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM events WHERE kind = 'agent.failed' \
+             AND EXISTS (SELECT 1 FROM json_each(data, '$.reopened') WHERE value = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// An agent's session ended normally but its Stop hook did not mark it
+    /// idle (the hook was cut short, e.g. by its timeout). Mark it idle, so
+    /// mail resumes it, with its task and leases as they were. Returns
+    /// false if the agent is no longer active with that process.
+    pub fn end_agent(&mut self, name: &str, pid: i64) -> Result<bool> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle', pid = NULL \
+             WHERE name = ?1 AND pid = ?2 AND status = 'active'",
+            params![name, pid],
+        )?;
+        if n > 0 {
+            event(&tx, now, name, "agent.ended", json!({ "pid": pid }))?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     /// An agent's process died while it was working: mark it failed, free
     /// its leases, reopen its tasks and tell the human. `note` adds context
     /// (e.g. where its log is). Returns false if the agent is no longer

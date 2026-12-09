@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use switchboard_core::api::{Request, Response, dispatch};
 use switchboard_core::model::{Agent, AgentStatus, Kind, Message, SendArgs};
-use switchboard_core::{HUMAN, Result as CoreResult, Store};
+use switchboard_core::{HUMAN, Result as CoreResult, SYSTEM, Store};
 
 use crate::config::Config;
 use crate::conflicts::{self, Work};
@@ -42,6 +42,10 @@ const LAUNCH_GRACE: Duration = Duration::from_secs(120);
 /// A woken agent resumes this long after the mail that woke it, so mail
 /// arriving together is handled in one run.
 const DEFAULT_WAKE_DELAY_SECS: u64 = 10;
+
+/// A queued task whose agents have failed this many times is taken off the
+/// queue instead of getting another; `SWITCHBOARD_MAX_FAILURES` overrides.
+const DEFAULT_MAX_FAILURES: i64 = 3;
 
 /// Agents the scheduler starts together launch this far apart, so later
 /// ones can read the prompt cache the first one writes rather than each
@@ -328,9 +332,12 @@ impl Shared {
         for a in &agents {
             match (a.status, a.pid) {
                 (AgentStatus::Active, Some(pid)) if !process_alive(pid) => {
-                    match self.limited_until(&a.name, now) {
-                        Some(until) => self.pause(&a.name, Some(pid), until),
-                        None => self.fail(&a.name, pid),
+                    if let Some(until) = self.limited_until(&a.name, now) {
+                        self.pause(&a.name, Some(pid), until);
+                    } else if self.finished(&a.name) {
+                        self.end(&a.name, pid);
+                    } else {
+                        self.fail(&a.name, pid);
                     }
                 }
                 // Stopped by the limit mid-turn, with its session ended
@@ -344,6 +351,23 @@ impl Shared {
             }
         }
         self.resume_paused(&agents, now);
+    }
+
+    /// Whether `agent`'s latest run ended with a successful result.
+    fn finished(&self, agent: &str) -> bool {
+        self.meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&harness::log_path(&self.home, agent))
+            .finished
+    }
+
+    fn end(&self, name: &str, pid: i64) {
+        match self.lock().end_agent(name, pid) {
+            Ok(true) => eprintln!("switchboard: {name}'s session ended; now idle"),
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: watchdog could not idle {name}: {e}"),
+        }
     }
 
     fn fail(self: &Arc<Self>, name: &str, pid: i64) {
@@ -467,6 +491,7 @@ impl Shared {
                 .count();
             (working, store.queued_ready().unwrap_or_default())
         };
+        let ready = self.drop_failing(ready);
         let mut launching = self
             .launching
             .lock()
@@ -493,6 +518,44 @@ impl Shared {
                 shared.start(&repo, id);
             });
         }
+    }
+
+    /// `ready` without tasks whose agents keep failing: those go off the
+    /// queue, and the human is told, rather than starting agent after agent.
+    fn drop_failing(
+        self: &Arc<Self>,
+        ready: Vec<switchboard_core::model::Task>,
+    ) -> Vec<switchboard_core::model::Task> {
+        let max = std::env::var("SWITCHBOARD_MAX_FAILURES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_MAX_FAILURES);
+        let mut store = self.lock();
+        let (keep, drop): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .partition(|t| store.task_failures(t.id).unwrap_or(0) < max);
+        for t in &drop {
+            let _ = store.unqueue(t.id);
+            let notice = SendArgs {
+                to: HUMAN.to_owned(),
+                subject: format!("#{} failed {max} times; off the queue", t.id),
+                body: format!(
+                    "Agents working on #{} \"{}\" stopped unexpectedly {max} times, so no more \
+                     are started on it. Their logs are in `switchboard logs`. When the cause is \
+                     fixed, `switchboard task queue {}` queues it again.",
+                    t.id, t.title, t.id
+                ),
+                kind: Kind::Failed,
+                ..Default::default()
+            };
+            if let Err(e) = store.send(SYSTEM, notice) {
+                eprintln!("switchboard: could not report #{}: {e}", t.id);
+            }
+        }
+        if !drop.is_empty() {
+            self.after_commit(store);
+        }
+        keep
     }
 
     fn start(self: &Arc<Self>, repo: &Path, id: i64) {
@@ -523,7 +586,7 @@ impl Shared {
             kind: Kind::Failed,
             ..Default::default()
         };
-        if let Err(e) = store.send(HUMAN, notice) {
+        if let Err(e) = store.send(SYSTEM, notice) {
             eprintln!("switchboard: could not report it: {e}");
         }
         self.after_commit(store);

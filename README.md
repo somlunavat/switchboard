@@ -101,7 +101,9 @@ its own, plus the dependencies between them. You see the plan and approve it
 agent on each queued task once it's ready, keeping at most `max_agents`
 working. When one finishes, the next ready task starts. `switchboard task
 add --queue` or `switchboard task queue <ids>` queues tasks of your own. A
-task whose agent can't be started leaves the queue, and you're told why.
+task whose agent can't be started leaves the queue, and you're told why. So
+does one whose agents stop unexpectedly three times
+(`SWITCHBOARD_MAX_FAILURES`), rather than getting agent after agent.
 
 ## Landing work
 

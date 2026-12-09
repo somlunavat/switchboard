@@ -579,6 +579,8 @@ printf '%s\n%s\n' '{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"pr
             .env("SWITCHBOARD_WORKTREES", home.dir.join("worktrees"))
             .env("SWITCHBOARD_WATCHDOG_SECS", "1")
             .env("SWITCHBOARD_SCHEDULE_SECS", "1")
+            // Crashes here are random, not a broken task: retry as needed.
+            .env("SWITCHBOARD_MAX_FAILURES", "1000")
             .env("SWITCHBOARD_CONFLICT_SECS", "0")
             .args(args)
             .output()
