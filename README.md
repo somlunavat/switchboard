@@ -49,6 +49,12 @@ pushes are always denied. With a remote, agents open a pull request, or only
 push if `gh` is missing. Without a remote, they commit locally. Anything after
 `--` goes straight to the harness.
 
+A gitignored `node_modules` in your checkout is cloned into each new worktree,
+so agents can run tests without installing first. The clone is copy-on-write
+(APFS, or reflink on Btrfs and XFS), so it takes no extra disk and an
+agent's changes never reach your checkout. Filesystems that can't clone are
+skipped rather than copied. `--fresh-deps` turns this off.
+
 To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
 or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.

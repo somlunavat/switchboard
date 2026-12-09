@@ -4,6 +4,7 @@
 mod cli;
 mod client;
 mod daemon;
+mod deps;
 mod harness;
 mod hooks;
 mod lean;
@@ -82,6 +83,9 @@ enum Cmd {
         /// git, gh, test. Comma-separated.
         #[arg(long, value_delimiter = ',', default_value = "auto")]
         allow: Vec<String>,
+        /// Don't clone the main checkout's node_modules into the worktree.
+        #[arg(long)]
+        fresh_deps: bool,
         /// Extra arguments for the harness, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -240,6 +244,7 @@ fn run(cli: Cli) -> Result<()> {
             harness,
             interactive,
             allow,
+            fresh_deps,
             args,
         } => spawn::run(
             &home,
@@ -250,6 +255,7 @@ fn run(cli: Cli) -> Result<()> {
                 harness,
                 interactive,
                 allow,
+                fresh_deps,
                 args,
             },
         ),
