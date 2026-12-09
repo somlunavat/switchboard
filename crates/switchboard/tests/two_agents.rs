@@ -12,6 +12,13 @@ use serde_json::{Value, json};
 const BIN: &str = env!("CARGO_BIN_EXE_switchboard");
 
 /// A private state dir and daemon, stopped and removed on drop.
+const GIT_IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "t"),
+    ("GIT_AUTHOR_EMAIL", "t@t"),
+    ("GIT_COMMITTER_NAME", "t"),
+    ("GIT_COMMITTER_EMAIL", "t@t"),
+];
+
 struct Env {
     home: PathBuf,
 }
@@ -1077,6 +1084,8 @@ fn land_rebases_tests_and_fast_forwards() {
             .env("SWITCHBOARD_CLAUDE_BIN", &fake)
             .env("SWITCHBOARD_WORKTREES", &worktrees)
             .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            // land commits (rebases); CI runners have no git identity.
+            .envs(GIT_IDENTITY)
             .env("SWITCHBOARD_CONFLICT_SECS", "0")
             .args(args)
             .output()
@@ -1210,6 +1219,8 @@ fn land_with_a_remote_pushes_for_the_pull_request() {
             .env("SWITCHBOARD_CLAUDE_BIN", &fake)
             .env("SWITCHBOARD_WORKTREES", &worktrees)
             .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            // land commits (rebases); CI runners have no git identity.
+            .envs(GIT_IDENTITY)
             .env("SWITCHBOARD_CONFLICT_SECS", "0")
             .args(args)
             .output()

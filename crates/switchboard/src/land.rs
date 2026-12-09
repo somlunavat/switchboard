@@ -194,9 +194,14 @@ fn land_one(
     let branch = agent.branch.as_deref().context("no branch")?;
     let git = |args: &[&str]| paths::git(Some(wt), args);
 
-    if git(&["rebase", "--quiet", onto]).is_err() {
+    if let Err(e) = git(&["rebase", "--quiet", onto]) {
         let files = git(&["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let _ = git(&["rebase", "--abort"]);
+        // Not a conflict (no identity, a hook, a locked index): the agent
+        // cannot fix that, so report it here instead.
+        if files.is_empty() {
+            return Err(e.context(format!("could not rebase onto {onto}")));
+        }
         let files = files
             .lines()
             .map(|f| format!("`{f}`"))
