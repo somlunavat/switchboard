@@ -60,8 +60,21 @@ impl Publish {
 }
 
 /// Expand `--allow` presets for a worktree. `auto` means edit, git, the
-/// project's test tools, and gh when pull requests are possible.
-fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Permissions> {
+/// project's test tools, and gh when pull requests are possible. The test
+/// tools always include the program of the configured `test` command:
+/// agents are told to run it, and headless they cannot ask to.
+fn permissions(
+    allow: &[String],
+    worktree: &Path,
+    publish: Publish,
+    test: Option<&str>,
+) -> Result<Permissions> {
+    let mut tools: Vec<String> = test.and_then(program).into_iter().collect();
+    for t in test_tools(worktree) {
+        if !tools.iter().any(|x| x == t) {
+            tools.push(t.to_owned());
+        }
+    }
     let mut p = Permissions::default();
     let mut add = |c: &str| {
         if !p.commands.iter().any(|x| x == c) {
@@ -75,11 +88,11 @@ fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Pe
             "edit" => edit = true,
             "git" => add("git"),
             "gh" => add("gh"),
-            "test" => test_tools(worktree).iter().for_each(|c| add(c)),
+            "test" => tools.iter().for_each(|c| add(c)),
             "auto" => {
                 edit = true;
                 add("git");
-                test_tools(worktree).iter().for_each(|c| add(c));
+                tools.iter().for_each(|c| add(c));
                 if publish == Publish::PullRequest {
                     add("gh");
                 }
@@ -91,6 +104,16 @@ fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Pe
     }
     p.edit = edit;
     Ok(p)
+}
+
+/// The program a shell command runs: its first word after any `VAR=value`
+/// assignments. None for commands too complex to name one program.
+fn program(command: &str) -> Option<String> {
+    let first = command
+        .split_whitespace()
+        .find(|w| !(w.contains('=') && !w.starts_with('=')))?;
+    let shell_syntax = |c: char| "|&;<>()$`'\"\\*?[]{}".contains(c);
+    (!first.chars().any(shell_syntax)).then(|| first.to_owned())
 }
 
 /// Build and test commands for the project in `dir`, from its manifests.
@@ -197,7 +220,7 @@ fn start(
     let publish = Publish::detect();
     let saved = Saved {
         args: o.args.clone(),
-        permissions: permissions(&o.allow, Path::new(wt), publish)?,
+        permissions: permissions(&o.allow, Path::new(wt), publish, config.test.as_deref())?,
     };
     harness::save(home, &agent.name, &saved)?;
 
@@ -357,19 +380,50 @@ mod tests {
     #[test]
     fn auto_permissions_follow_the_repo() {
         let d = dir_with(&["Cargo.toml", "calc.py"]);
-        let p = permissions(&["auto".into()], &d, Publish::PullRequest).unwrap();
+        let p = permissions(&["auto".into()], &d, Publish::PullRequest, None).unwrap();
         assert!(p.edit);
         assert_eq!(
             p.commands,
             ["git", "cargo", "python3", "python", "pytest", "uv", "gh"]
         );
-        let local = permissions(&["auto".into()], &d, Publish::Local).unwrap();
+        let local = permissions(&["auto".into()], &d, Publish::Local, None).unwrap();
         assert!(!local.commands.contains(&"gh".to_owned()));
         assert_eq!(
-            permissions(&["none".into()], &d, Publish::Local).unwrap(),
+            permissions(&["none".into()], &d, Publish::Local, None).unwrap(),
             Permissions::default()
         );
-        assert!(permissions(&["root".into()], &d, Publish::Local).is_err());
+        assert!(permissions(&["root".into()], &d, Publish::Local, None).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_configured_test_command_is_always_allowed() {
+        // Python code only below the root, as in a package with tests/:
+        // the manifest heuristics find nothing, the test command does.
+        let d = dir_with(&["README.md"]);
+        let test = "python3 -m unittest discover -s tests -q";
+        let p = permissions(&["auto".into()], &d, Publish::Local, Some(test)).unwrap();
+        assert_eq!(p.commands, ["git", "python3"]);
+        let p = permissions(&["test".into()], &d, Publish::Local, Some(test)).unwrap();
+        assert_eq!(p.commands, ["python3"]);
+        assert!(
+            permissions(&["git".into()], &d, Publish::Local, Some(test))
+                .unwrap()
+                .commands
+                .iter()
+                .all(|c| c == "git"),
+            "only auto and test add it"
+        );
+        assert_eq!(
+            program("CI=1 RUST_LOG=warn cargo test").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            program("./scripts/check.sh --fast").as_deref(),
+            Some("./scripts/check.sh")
+        );
+        assert_eq!(program("$(npm bin)/jest"), None);
+        assert_eq!(program(""), None);
         let _ = std::fs::remove_dir_all(d);
     }
 
