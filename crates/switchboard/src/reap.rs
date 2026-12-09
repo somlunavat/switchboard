@@ -49,7 +49,10 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
     let status: Status = client.get("status", Value::Null)?;
     let base = match &o.base {
         Some(b) => b.clone(),
-        None => main_branch()?,
+        None => match crate::config::Config::current()?.base {
+            Some(b) => b,
+            None => main_branch()?,
+        },
     };
 
     let mut agents: Vec<&Agent> = Vec::new();

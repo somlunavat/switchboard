@@ -3,8 +3,10 @@
 
 mod cli;
 mod client;
+mod config;
 mod daemon;
 mod deps;
+mod doctor;
 mod harness;
 mod hooks;
 mod lean;
@@ -58,6 +60,15 @@ enum Cmd {
     /// Handle a Claude Code hook event (called by Claude Code).
     #[command(hide = true)]
     Hook { event: hooks::Event },
+    /// Set up this repository: detect settings, write .switchboard.toml and
+    /// check that agents can run.
+    Init {
+        /// Rewrite an existing .switchboard.toml.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check that agents can run here, and say how to fix what is wrong.
+    Doctor,
     /// Write Claude Code hook config into a project's .claude/settings.local.json.
     InstallHooks {
         /// Project directory (default: current directory).
@@ -70,9 +81,10 @@ enum Cmd {
         /// Agent name (default: agent-<n>).
         #[arg(long)]
         name: Option<String>,
-        /// Commit or branch the worktree starts from.
-        #[arg(long, default_value = "HEAD")]
-        base: String,
+        /// Commit or branch the worktree starts from (default: the config's
+        /// base, else HEAD).
+        #[arg(long)]
+        base: Option<String>,
         #[arg(long, default_value = "claude-code")]
         harness: String,
         /// Run attached to this terminal instead of headless in the background.
@@ -223,6 +235,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Hook { .. } => unreachable!("handled in main"),
         Cmd::Daemon { stop: false } => daemon::run(&home),
         Cmd::Daemon { stop: true } => stop_daemon(&home),
+        Cmd::Init { force } => doctor::init(&home, force),
+        Cmd::Doctor => doctor::doctor(&home),
         Cmd::Mcp => mcp::Server::new(cli.agent, home).serve(),
         Cmd::InstallHooks { dir } => {
             let dir = match dir {

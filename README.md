@@ -24,7 +24,27 @@ Each tarball has a `.sha256` next to it. Or build from source:
 cargo install --git https://github.com/somlunavat/switchboard switchboard
 ```
 
-There's no setup step. Any command starts the daemon on demand. State lives
+In your repository, run `switchboard init`. It writes `.switchboard.toml` with
+the base branch, test command and setup command it detects. It then checks
+git, Claude Code (installed and logged in), `gh`, and the daemon. Each
+problem it finds comes with the exact command that fixes it.
+`switchboard doctor` reruns those checks at any time. Commit the file so
+everyone running agents on the repo shares the settings:
+
+```toml
+base = "main"
+setup = "uv sync"        # runs in each new worktree before its agent starts
+test = "cargo test"      # agents run it before finishing; work lands only when it passes
+max_agents = 4
+
+[locks]
+shared = ["Cargo.lock", "package.json"]   # never locked automatically
+
+[budget]
+per_agent_usd = 5.0
+```
+
+Any command starts the daemon on demand. State lives
 in `.git/switchboard/` of the repository you run it in, and every worktree of
 that repository shares it.
 

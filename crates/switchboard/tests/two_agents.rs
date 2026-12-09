@@ -587,3 +587,92 @@ fn agent_payloads_stay_within_budget() {
         start.len()
     );
 }
+
+#[test]
+fn init_configures_and_spawn_runs_setup() {
+    let env = Env::new("init");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("Cargo.toml"), "").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    // A stand-in Claude Code that is installed, logged in and exits at once.
+    let fake = base.join("claude");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\ncase \"$1\" in --version) echo '9.9 (Claude Code)';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"test\"}';; esac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        env.cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["init"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("test:  cargo test") && stdout.contains("Ready."),
+        "{stdout}"
+    );
+    let config = std::fs::read_to_string(repo.join(".switchboard.toml")).unwrap();
+    assert!(
+        config.contains("base = \"main\"") && config.contains("test = \"cargo test\""),
+        "{config}"
+    );
+
+    // Setup runs in the new worktree before the agent starts.
+    std::fs::write(
+        repo.join(".switchboard.toml"),
+        config.replace("# setup = \"npm ci\"", "setup = \"touch setup-ran\""),
+    )
+    .unwrap();
+    let out = run(&["spawn", "first"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("setup:    touch setup-ran"));
+    assert!(worktrees.join("agent-1/setup-ran").exists());
+
+    // A failing setup leaves no worktree or branch, and the task stays open.
+    std::fs::write(repo.join(".switchboard.toml"), "setup = \"exit 3\"\n").unwrap();
+    let out = run(&["spawn", "second"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("setup `exit 3` failed"));
+    assert!(!worktrees.join("agent-2").exists());
+    assert!(env.cli(&["task", "list", "--ready"]).contains("second"));
+
+    // doctor reports a broken config with the fix.
+    std::fs::write(repo.join(".switchboard.toml"), "max_agent = 2\n").unwrap();
+    let out = run(&["doctor"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unknown field `max_agent`"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}
