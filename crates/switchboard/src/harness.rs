@@ -177,7 +177,7 @@ fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<Child> {
 
 pub struct ClaudeCode;
 
-const HOOK_EVENTS: &[(&str, Option<&str>, &str, Option<u64>)] = &[
+pub const HOOK_EVENTS: &[(&str, Option<&str>, &str, Option<u64>)] = &[
     ("SessionStart", None, "session-start", None),
     ("PostToolUse", Some("*"), "post-tool-use", None),
     (
@@ -288,6 +288,19 @@ fn claude_permissions(p: &Permissions, extra: &[String]) -> Vec<String> {
         out.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
     }
     out
+}
+
+/// Whether `dir`'s .claude/settings.local.json already runs switchboard hooks.
+pub fn hooks_installed(dir: &Path) -> bool {
+    let Ok(raw) = fs::read(dir.join(".claude").join("settings.local.json")) else {
+        return false;
+    };
+    let settings: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    settings["hooks"].as_object().is_some_and(|h| {
+        h.values()
+            .flat_map(|l| l.as_array().into_iter().flatten())
+            .any(is_switchboard_entry)
+    })
 }
 
 fn is_switchboard_entry(entry: &Value) -> bool {

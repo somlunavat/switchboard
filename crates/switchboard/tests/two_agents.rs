@@ -678,3 +678,87 @@ fn init_configures_and_spawn_runs_setup() {
     assert!(stdout.contains("unknown field `max_agent`"), "{stdout}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plugin_joins_only_initialized_repos_once() {
+    let env = Env::new("plugin");
+    let base = env.home.with_extension("repo");
+    let repo = base.join("repo");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hook = |dir: &std::path::Path, extra: &[(&str, &str)]| {
+        let mut c = env.cmd(None);
+        c.current_dir(dir)
+            .env_remove("SWITCHBOARD_WORKTREE")
+            .args(["hook", "session-start", "--plugin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"{}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tools = |dir: &std::path::Path, home: bool| {
+        let mut c = Command::new(BIN);
+        c.current_dir(dir)
+            .env_remove("SWITCHBOARD_AGENT")
+            .env_remove("SWITCHBOARD_WORKTREE")
+            .args(["mcp", "--plugin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if home {
+            c.env("SWITCHBOARD_HOME", &env.home);
+        } else {
+            c.env_remove("SWITCHBOARD_HOME");
+        }
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply["result"]["tools"].as_array().unwrap().len()
+    };
+
+    // Not initialized: the plugin stays out entirely.
+    assert_eq!(hook(&repo, &[]), "");
+    assert_eq!(tools(&repo, true), 0);
+    // Outside any git repository the server still starts, with no tools.
+    assert_eq!(tools(&base, false), 0);
+
+    std::fs::write(repo.join(".switchboard.toml"), "").unwrap();
+    let out = hook(&repo, &[]);
+    assert!(out.contains("You are `lead`, the human's session"), "{out}");
+    assert!(
+        !out.contains("claim"),
+        "the lead is not told to claim tasks: {out}"
+    );
+    assert!(tools(&repo, true) > 0);
+    assert!(hook(&repo, &[("SWITCHBOARD_AGENT", "reviewer")]).contains("You are `reviewer`"));
+
+    // Spawned agents and install-hooks projects already have hooks.
+    assert_eq!(hook(&repo, &[("SWITCHBOARD_WORKTREE", "/elsewhere")]), "");
+    env.cli(&["install-hooks", repo.to_str().unwrap()]);
+    assert_eq!(hook(&repo, &[]), "");
+    let _ = std::fs::remove_dir_all(&base);
+}

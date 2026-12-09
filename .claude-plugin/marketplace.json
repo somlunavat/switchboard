@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "switchboard",
+  "description": "Coordination for parallel coding agents: mail, tasks and file locks.",
+  "owner": {
+    "name": "somlunavat"
+  },
+  "plugins": [
+    {
+      "name": "switchboard",
+      "source": "./plugin",
+      "description": "Join the switchboard coordinating the coding agents in this repository."
+    }
+  ]
+}

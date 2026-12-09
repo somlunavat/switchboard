@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "switchboard",
+  "version": "0.2.0",
+  "description": "Join the switchboard coordinating the coding agents in this repository: mail, tasks and file locks, with no per-session setup. Needs the switchboard binary on PATH and a repository set up with `switchboard init`.",
+  "author": { "name": "somlunavat" },
+  "homepage": "https://github.com/somlunavat/switchboard",
+  "repository": "https://github.com/somlunavat/switchboard",
+  "license": "MIT"
+}

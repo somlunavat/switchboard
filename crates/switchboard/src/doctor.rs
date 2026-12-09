@@ -232,7 +232,7 @@ fn claude() -> Vec<Check> {
             "install it: https://claude.com/claude-code",
         )];
     };
-    let mut out = vec![Check::ok("Claude Code", v)];
+    let mut out = vec![Check::ok("Claude Code", v), plugin(&bin)];
     if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
         out.push(Check::ok("Claude login", "ANTHROPIC_API_KEY is set"));
         return out;
@@ -260,6 +260,36 @@ fn claude() -> Vec<Check> {
         ),
     });
     out
+}
+
+/// Optional: without the plugin, only spawned agents join; the human's own
+/// sessions do not.
+fn plugin(bin: &str) -> Check {
+    let installed = Command::new(bin)
+        .args(["plugin", "list", "--json"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|l| {
+            l.as_array()?.iter().find_map(|p| {
+                let id = p["id"].as_str()?;
+                id.starts_with("switchboard@").then(|| p["enabled"] == true)
+            })
+        });
+    match installed {
+        Some(true) => Check::ok("plugin", "your Claude sessions here join as `lead`"),
+        Some(false) => Check::warn(
+            "plugin",
+            "installed but disabled",
+            "claude plugin enable switchboard",
+        ),
+        None => Check::warn(
+            "plugin",
+            "not installed: only spawned agents join, not your own sessions",
+            "claude plugin marketplace add somlunavat/switchboard && claude plugin install switchboard@switchboard",
+        ),
+    }
 }
 
 fn gh() -> Check {
