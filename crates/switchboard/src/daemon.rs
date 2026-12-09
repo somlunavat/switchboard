@@ -43,6 +43,11 @@ const LAUNCH_GRACE: Duration = Duration::from_secs(120);
 /// arriving together is handled in one run.
 const DEFAULT_WAKE_DELAY_SECS: u64 = 10;
 
+/// Agents the scheduler starts together launch this far apart, so later
+/// ones can read the prompt cache the first one writes rather than each
+/// writing it (a cache entry is readable once its first response starts).
+const START_STAGGER: Duration = Duration::from_secs(5);
+
 /// Paused agents resume this far apart once the usage limit resets, so they
 /// do not all start at the same moment.
 const RESUME_STAGGER: Duration = Duration::from_secs(5);
@@ -441,6 +446,10 @@ impl Shared {
     /// `max_agents` working. Each start runs `switchboard spawn`, as a human
     /// would; one that fails takes its task off the queue and says why.
     fn schedule(self: &Arc<Self>, repo: &Path) {
+        let stagger = std::env::var("SWITCHBOARD_START_STAGGER_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(START_STAGGER, Duration::from_secs);
         let Ok(config) = Config::load(repo) else {
             return;
         };
@@ -476,11 +485,14 @@ impl Shared {
             .filter(|id| !launching.contains_key(id))
             .take(slots)
             .collect();
-        for id in start {
+        for (i, id) in start.into_iter().enumerate() {
             launching.insert(id, Instant::now());
             let shared = self.clone();
             let repo = repo.to_owned();
-            thread::spawn(move || shared.start(&repo, id));
+            thread::spawn(move || {
+                thread::sleep(stagger * i as u32);
+                shared.start(&repo, id);
+            });
         }
     }
 

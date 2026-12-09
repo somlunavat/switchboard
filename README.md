@@ -264,6 +264,13 @@ plan unless `max_agents` is set: 2 on Pro, 3 on Max, Team and Enterprise, 5
 on Ultra, 4 with an API key. `switchboard doctor` shows the plan it found;
 `SWITCHBOARD_PLAN` overrides it.
 
+Headless agents start with Claude Code's
+`--exclude-dynamic-system-prompt-sections`, which keeps the worktree path and
+git status out of the system prompt. Agents in different worktrees then share
+one cached prompt instead of each writing its own, and the scheduler starts
+agents 5s apart so the later ones can read it. `switchboard doctor` checks
+your Claude Code supports it; `SWITCHBOARD_SHARED_CACHE=0` turns it off.
+
 ## Conflicts
 
 Every minute (`SWITCHBOARD_CONFLICT_SECS`; `0` turns it off), the daemon

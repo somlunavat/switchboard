@@ -276,14 +276,14 @@ impl Harness for ClaudeCode {
             cmd.arg(l.prompt);
             return Err(cmd.exec()).context("failed to exec claude");
         }
-        cmd.args(["-p", l.prompt]).args(stream_json(l.args));
+        cmd.args(["-p", l.prompt]).args(headless_flags(l.args));
         spawn_detached(cmd, l.home, &l.agent.name).map(Some)
     }
 
     fn resume(&self, l: &Launch, session_id: &str) -> Result<Child> {
         let mut cmd = self.command(l)?;
         cmd.args(["--resume", session_id, "-p", l.prompt])
-            .args(stream_json(l.args));
+            .args(headless_flags(l.args));
         spawn_detached(cmd, l.home, &l.agent.name)
     }
 
@@ -328,15 +328,24 @@ impl Harness for ClaudeCode {
     }
 }
 
-/// Log headless runs as stream-json events, which `activity` reads, unless
-/// the user chose an output format.
-fn stream_json(extra: &[String]) -> &'static [&'static str] {
-    if extra.iter().any(|a| a.starts_with("--output-format")) {
-        &[]
-    } else {
-        &["--output-format", "stream-json", "--verbose"]
+/// Flags for headless runs. They log stream-json events, which `activity`
+/// reads, unless the user chose an output format. They keep per-machine
+/// details (the worktree path, git status) out of the system prompt, so
+/// agents in different worktrees share its prompt cache rather than each
+/// writing their own; `SWITCHBOARD_SHARED_CACHE=0` turns that off.
+fn headless_flags(extra: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !extra.iter().any(|a| a.starts_with("--output-format")) {
+        out.extend(["--output-format", "stream-json", "--verbose"]);
     }
+    if env::var("SWITCHBOARD_SHARED_CACHE").map_or(true, |v| v != "0") {
+        out.push(SHARED_CACHE_FLAG);
+    }
+    out
 }
+
+/// Claude Code's flag for a system prompt that is the same in every worktree.
+pub const SHARED_CACHE_FLAG: &str = "--exclude-dynamic-system-prompt-sections";
 
 /// Claude Code flags for `p`: one `--allowedTools` list (the switchboard
 /// tools plus each command), the deny list, and acceptEdits unless the

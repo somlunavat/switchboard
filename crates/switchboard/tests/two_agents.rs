@@ -35,6 +35,7 @@ impl Env {
         c.env("SWITCHBOARD_HOME", &self.home)
             .env("SWITCHBOARD_PLAN", "api")
             .env("SWITCHBOARD_WAKE_DELAY_SECS", "0")
+            .env("SWITCHBOARD_START_STAGGER_SECS", "0")
             .env_remove("SWITCHBOARD_AGENT")
             .env_remove("SWITCHBOARD_HEADLESS")
             .env_remove("SWITCHBOARD_NTFY_TOPIC")
@@ -651,7 +652,7 @@ fn init_configures_and_spawn_runs_setup() {
     let fake = base.join("claude");
     std::fs::write(
         &fake,
-        "#!/bin/sh\ncase \"$1\" in --version) echo '9.9 (Claude Code)';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"test\"}';; esac\nexit 0\n",
+        "#!/bin/sh\ncase \"$1\" in --version) echo '9.9 (Claude Code)';; --help) echo '  --exclude-dynamic-system-prompt-sections';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"test\"}';; esac\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

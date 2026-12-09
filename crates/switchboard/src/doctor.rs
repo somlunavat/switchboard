@@ -232,7 +232,7 @@ fn claude() -> Vec<Check> {
             "install it: https://claude.com/claude-code",
         )];
     };
-    let mut out = vec![Check::ok("Claude Code", v), plugin(&bin)];
+    let mut out = vec![Check::ok("Claude Code", v), plugin(&bin), shared_cache(&bin)];
     if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
         out.push(Check::ok("Claude login", "ANTHROPIC_API_KEY is set"));
         return out;
@@ -259,6 +259,29 @@ fn claude() -> Vec<Check> {
         ),
     });
     out
+}
+
+/// Whether this Claude Code can share agents' prompt cache across worktrees.
+fn shared_cache(bin: &str) -> Check {
+    if std::env::var("SWITCHBOARD_SHARED_CACHE").is_ok_and(|v| v == "0") {
+        return Check::ok("prompt cache", "sharing off (SWITCHBOARD_SHARED_CACHE=0)");
+    }
+    let help = Command::new(bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if help.contains(crate::harness::SHARED_CACHE_FLAG) {
+        Check::ok("prompt cache", "shared across agents' worktrees")
+    } else {
+        Check::fail(
+            "prompt cache",
+            format!("this Claude Code has no {}", crate::harness::SHARED_CACHE_FLAG),
+            "claude update, or set SWITCHBOARD_SHARED_CACHE=0",
+        )
+    }
 }
 
 /// Optional: without the plugin, only spawned agents join; the human's own
