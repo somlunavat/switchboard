@@ -156,6 +156,9 @@ struct App {
     events: Vec<LogEvent>,
     /// Each working agent's latest text or tool call, from its log.
     activity: HashMap<String, String>,
+    /// Each agent's spend so far, in USD, from its log.
+    spend: HashMap<String, f64>,
+    meter: crate::activity::Meter,
     focus: Pane,
     selected: [usize; 4],
     mode: Mode,
@@ -174,6 +177,8 @@ impl App {
             leases: Vec::new(),
             events: Vec::new(),
             activity: HashMap::new(),
+            spend: HashMap::new(),
+            meter: crate::activity::Meter::default(),
             focus: Pane::Agents,
             selected: [0; 4],
             mode: Mode::Normal,
@@ -216,6 +221,17 @@ impl App {
                         let doing = crate::activity::latest(&log, a.worktree_path.as_deref())?;
                         Some((a.name.clone(), doing))
                     })
+                    .collect();
+                let meter = &mut self.meter;
+                self.spend = self
+                    .agents
+                    .iter()
+                    .map(|a| {
+                        let log = crate::harness::log_path(&conn.home, &a.name);
+                        (a.name.clone(), meter.spend(&log))
+                    })
+                    .filter(|(_, s)| s.runs > 0)
+                    .map(|(n, s)| (n, s.usd))
                     .collect();
                 self.offline = None;
             }
@@ -698,6 +714,10 @@ impl App {
                 self.leases.len()
             )),
         ];
+        let spent: f64 = self.spend.values().sum();
+        if spent > 0.0 {
+            spans.push(Span::raw(format!(" · ${spent:.2} spent")));
+        }
         if waiting > 0 {
             spans.push(Span::styled(
                 format!("  {waiting} waiting on you"),
@@ -781,6 +801,11 @@ impl App {
                     Span::styled(a.status.as_str(), agent_style(a.status)),
                     Span::raw(task),
                     Span::raw(ago(self.now, a.last_seen_at)).dim(),
+                    Span::raw(
+                        self.spend
+                            .get(&a.name)
+                            .map_or(String::new(), |usd| format!("${usd:.2}")),
+                    ),
                     Span::raw(self.activity.get(&a.name).cloned().unwrap_or_default()),
                 ])
             })
@@ -795,6 +820,7 @@ impl App {
                 ("status", Constraint::Length(7)),
                 ("task", Constraint::Length(5)),
                 ("seen", Constraint::Length(8)),
+                ("cost", Constraint::Length(7)),
                 ("doing", Constraint::Fill(1)),
             ],
             rows,

@@ -437,7 +437,10 @@ fn run(cli: Invocation) -> Result<()> {
             tui::run(&home, &me)
         }
         Cmd::Status => {
-            cli::print_status(&connect()?.get("status", Value::Null)?);
+            cli::print_status(&connect()?.get("status", Value::Null)?, |agent| {
+                let s = activity::spend(&harness::log_path(&home, agent));
+                (s.runs > 0).then_some(s.usd)
+            });
             Ok(())
         }
         Cmd::Attach { agent } => {

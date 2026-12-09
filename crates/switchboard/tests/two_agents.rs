@@ -956,3 +956,86 @@ fn attach_takes_over_and_detach_hands_back() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn agents_over_budget_are_not_resumed() {
+    let env = Env::new("over-budget");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join(".switchboard.toml"),
+        "[budget]\nper_agent_usd = 1.0\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // A stand-in agent: one $1.50 run, then it stops like a headless agent.
+    let fake = base.join("claude");
+    let runs = base.join("runs");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho run >> {runs}\necho '{{\"session_id\":\"s1\"}}' | {BIN} hook session-start >/dev/null\n\
+             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":3,\"total_cost_usd\":1.5}}'\n\
+             echo '{{}}' | {BIN} hook stop >/dev/null\n",
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["spawn", "expensive work"]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut inbox = String::new();
+    while !inbox.contains("budget") && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        inbox.push_str(&run(&["mail"]));
+    }
+    assert!(
+        inbox.contains("agent-1 reached its $1.00 budget"),
+        "{inbox}"
+    );
+    let status = run(&["status"]);
+    assert!(
+        status
+            .lines()
+            .any(|l| l.contains("agent-1") && l.contains("idle") && l.contains("$1.50")),
+        "{status}"
+    );
+    // Mail no longer resumes it, and the notice is not repeated.
+    run(&["mail", "send", "agent-1", "one more thing"]);
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    assert!(run(&["mail"]).contains("inbox empty"));
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
