@@ -163,7 +163,7 @@ pub fn tools() -> Vec<Value> {
     let kind = json!({
         "type": "string",
         "enum": ["info", "question", "needs_decision", "blocked", "failed", "done"],
-        "description": "Default info. needs_decision, blocked, failed and done push to the human's phone",
+        "description": "Default info: read when the recipient next works; it does not wake an idle agent. Use question (or ack) when you need them to act. needs_decision, blocked, failed and done push to the human's phone",
     });
     let refs =
         json!({ "description": "Paths, task ids, commit shas, PR urls: references, not payloads" });

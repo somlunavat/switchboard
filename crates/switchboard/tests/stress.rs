@@ -50,6 +50,7 @@ impl Home {
         let mut c = Command::new(BIN);
         c.env("SWITCHBOARD_HOME", &self.dir)
             .env("SWITCHBOARD_PLAN", "api")
+            .env("SWITCHBOARD_WAKE_DELAY_SECS", "0")
             .env_remove("SWITCHBOARD_AGENT")
             .env_remove("SWITCHBOARD_HEADLESS")
             .env_remove("SWITCHBOARD_WORKTREE")
