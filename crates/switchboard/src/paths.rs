@@ -57,16 +57,22 @@ pub fn socket(home: &Path) -> PathBuf {
 }
 
 /// Agent worktrees live beside the main checkout: `<repo>.worktrees/<agent>`.
+/// The repository's main checkout (where `.git` lives), even when run from
+/// an agent's worktree.
+pub fn main_checkout() -> Result<PathBuf> {
+    let common = git_common_dir()?;
+    Ok(if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().unwrap_or(&common).to_path_buf()
+    } else {
+        common
+    })
+}
+
 pub fn worktree_root() -> Result<PathBuf> {
     if let Some(r) = env::var_os("SWITCHBOARD_WORKTREES").filter(|r| !r.is_empty()) {
         return Ok(PathBuf::from(r));
     }
-    let common = git_common_dir()?;
-    let main = if common.file_name().is_some_and(|n| n == ".git") {
-        common.parent().unwrap_or(&common).to_path_buf()
-    } else {
-        common
-    };
+    let main = main_checkout()?;
     let name = main
         .file_name()
         .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned());
