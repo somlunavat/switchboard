@@ -787,6 +787,48 @@ impl Store {
             .find(|l| glob::matches(&l.resource["path:".len()..], &path)))
     }
 
+    /// `agent` is about to edit `path`. Blocked if another agent holds it
+    /// exclusively; otherwise, with `lock`, take an exclusive lease on the
+    /// file unless one of the agent's own leases already covers it. A lock
+    /// that would overlap someone's shared lease is skipped, not an error:
+    /// shared leases admit edits.
+    pub fn edit(&mut self, agent: &str, path: &str, lock: bool) -> Result<EditCheck> {
+        if let Some(l) = self.check_edit(agent, path)? {
+            return Ok(EditCheck {
+                blocked: Some(l),
+                locked: None,
+            });
+        }
+        let path = glob::normalize(path);
+        if !lock || agent == HUMAN {
+            return Ok(EditCheck::default());
+        }
+        let covered = query_leases(
+            &self.conn,
+            "holder = ?1 AND expires_at > ?2 AND resource LIKE 'path:%'",
+            params![agent, self.now()],
+        )?
+        .iter()
+        .any(|l| glob::matches(&l.resource["path:".len()..], &path));
+        if covered {
+            return Ok(EditCheck::default());
+        }
+        let resource = format!("path:{path}");
+        let args = LeaseArgs {
+            resource: resource.clone(),
+            exclusive: true,
+            ttl_secs: None,
+        };
+        match self.lease(agent, args) {
+            Ok(_) => Ok(EditCheck {
+                blocked: None,
+                locked: Some(resource),
+            }),
+            Err(Error::Conflict(_)) => Ok(EditCheck::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     // ---- views -------------------------------------------------------------
 
     /// What a starting session needs to know. Records its session id.

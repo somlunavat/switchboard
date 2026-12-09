@@ -619,3 +619,73 @@ fn prune_keeps_mail_still_owed_an_ack() {
     // Nothing left to prune.
     assert_eq!(db.store.prune(30).unwrap().messages, 0);
 }
+
+#[test]
+fn first_edit_locks_the_file() {
+    let mut db = Db::new("edit");
+    let edit = |db: &mut Db, who: &str, path: &str, lock: bool| {
+        db.ok(who, "edit", json!({"path": path, "lock": lock}))
+    };
+    let held = |db: &mut Db| -> Vec<String> {
+        db.ok("human", "lease_list", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                format!(
+                    "{} {}",
+                    l["holder"].as_str().unwrap(),
+                    l["resource"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+
+    // First edit takes the file; a second edit by the same agent adds nothing.
+    assert_eq!(
+        edit(&mut db, "a1", "./src/parser.rs", true)["locked"],
+        "path:src/parser.rs"
+    );
+    assert_eq!(
+        edit(&mut db, "a1", "src/parser.rs", true)["locked"],
+        Value::Null
+    );
+    // Another agent is blocked, and takes nothing.
+    let other = edit(&mut db, "a2", "src/parser.rs", true);
+    assert_eq!(other["blocked"]["holder"], "a1");
+    assert_eq!(held(&mut db), ["a1 path:src/parser.rs"]);
+
+    // Shared files (lock: false) are never locked.
+    assert_eq!(
+        edit(&mut db, "a2", "Cargo.lock", false),
+        json!({"blocked": null, "locked": null})
+    );
+    // A file under the agent's own directory lease needs no lock of its own.
+    db.ok("a2", "lease", json!({"resource": "path:docs/**"}));
+    assert_eq!(
+        edit(&mut db, "a2", "docs/guide.md", true)["locked"],
+        Value::Null
+    );
+    // Someone's shared lease admits edits, so nothing is locked over it.
+    db.ok(
+        "a3",
+        "lease",
+        json!({"resource": "path:web/**", "exclusive": false}),
+    );
+    assert_eq!(
+        edit(&mut db, "a1", "web/app.ts", true),
+        json!({"blocked": null, "locked": null})
+    );
+    // The human is never blocked and never locks.
+    assert_eq!(
+        edit(&mut db, "human", "src/parser.rs", true),
+        json!({"blocked": null, "locked": null})
+    );
+
+    // Auto-locks are ordinary leases: `done`-style release frees the file.
+    db.ok("a1", "release", json!({}));
+    assert_eq!(
+        edit(&mut db, "a2", "src/parser.rs", true)["locked"],
+        "path:src/parser.rs"
+    );
+}

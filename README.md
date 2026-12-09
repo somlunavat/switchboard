@@ -165,7 +165,12 @@ Agents' tools call them leases; the human CLI calls them locks.
 - **PostToolUse** adds a one-line notice when new mail arrives. It also renews
   the agent's locks once less than half their length remains. An agent that
   goes idle, finishes or fails stops renewing, so its locks expire.
-- **PreToolUse** denies edits under a path another agent holds exclusively and names the holder.
+- **PreToolUse** locks a file for the agent the first time it edits it, so
+  two agents can't change the same file without knowing. It denies edits
+  under a path another agent holds exclusively, and names the holder. Files
+  on `[locks] shared` in `.switchboard.toml` (lockfiles, manifests, READMEs
+  by default) are never locked. Auto-locks are ordinary leases: renewed while
+  the agent works, released by `done`, lapsing when it goes idle.
 - **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
 
 Hooks never block the human.

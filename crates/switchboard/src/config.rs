@@ -12,6 +12,8 @@ pub const FILE: &str = ".switchboard.toml";
 
 /// Files agents commonly all need to touch. Locking them on first edit
 /// would serialize every agent behind one, so they are never auto-locked.
+/// As in .gitignore, a pattern without a `/` matches a file name at any
+/// depth.
 pub const DEFAULT_SHARED: &[&str] = &[
     "package.json",
     "package-lock.json",
@@ -24,8 +26,8 @@ pub const DEFAULT_SHARED: &[&str] = &[
     "poetry.lock",
     "go.mod",
     "go.sum",
-    "**/CHANGELOG.md",
-    "**/README.md",
+    "CHANGELOG.md",
+    "README.md",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +105,20 @@ impl Config {
         Self::load(&crate::paths::main_checkout()?)
     }
 
+    /// Whether `path` (relative to the repository root) is on the shared
+    /// list, and so never locked automatically.
+    pub fn is_shared(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.locks.shared.iter().any(|p| {
+            let p = p.trim_start_matches("./");
+            if p.contains('/') {
+                switchboard_core::glob::matches(p, path)
+            } else {
+                switchboard_core::glob::matches(p, name)
+            }
+        })
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let c: Self = toml::from_str(text)?;
         anyhow::ensure!(c.max_agents >= 1, "max_agents must be at least 1");
@@ -157,6 +173,29 @@ mod tests {
         assert_eq!(c.max_agents, 4);
         assert!(c.locks.shared.contains(&"Cargo.lock".to_owned()));
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn shared_patterns_match_like_gitignore() {
+        let c = Config {
+            locks: Locks {
+                shared: vec!["package.json".into(), "docs/**".into(), "*.lock".into()],
+            },
+            ..Config::default()
+        };
+        assert!(c.is_shared("package.json"));
+        assert!(
+            c.is_shared("apps/web/package.json"),
+            "bare names match at any depth"
+        );
+        assert!(c.is_shared("docs/guide/intro.md"));
+        assert!(
+            !c.is_shared("src/docs/intro.md"),
+            "patterns with a slash are anchored"
+        );
+        assert!(c.is_shared("Cargo.lock"));
+        assert!(!c.is_shared("src/main.rs"));
+        assert!(Config::default().is_shared("crates/core/Cargo.toml"));
     }
 
     #[test]

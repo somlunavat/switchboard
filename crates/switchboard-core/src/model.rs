@@ -350,6 +350,24 @@ pub struct PathArgs {
     pub path: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditArgs {
+    pub path: String,
+    /// Lock the file for the editor if nobody holds it.
+    #[serde(default)]
+    pub lock: bool,
+}
+
+/// Outcome of an agent's intent to edit a file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct EditCheck {
+    /// Another agent's exclusive lease covering the file.
+    pub blocked: Option<Lease>,
+    /// The lease just taken on the file for the editor.
+    pub locked: Option<String>,
+}
+
 fn default_true() -> bool {
     true
 }

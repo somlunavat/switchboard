@@ -121,6 +121,10 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
         }
         "new_mail" => to(store.new_mail(agent, args::<MarkReadArgs>(a)?.mark_read)?),
         "check_edit" => to(store.check_edit(agent, &args::<PathArgs>(a)?.path)?),
+        "edit" => {
+            let a: EditArgs = args(a)?;
+            to(store.edit(agent, &a.path, a.lock)?)
+        }
         "set_status" if agent != HUMAN => to(store.set_agent_status(agent, args(a)?)?),
 
         _ => Err(crate::Error::Invalid(format!("unknown operation `{op}`"))),

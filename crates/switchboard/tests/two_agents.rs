@@ -196,6 +196,32 @@ fn lease_conflict() {
 }
 
 #[test]
+fn edits_lock_files_without_asking() {
+    let env = Env::new("autolock");
+    let wt = [("SWITCHBOARD_WORKTREE", "/repo")];
+    // agent-1 just edits; the hook locks the file for it.
+    assert!(
+        env.hook("agent-1", "pre-tool-use", edit("/repo/src/lib.rs"), &wt)
+            .is_none()
+    );
+    assert!(env.cli(&["lock"]).contains("path:src/lib.rs"));
+    let deny = env
+        .hook("agent-2", "pre-tool-use", edit("/repo/src/lib.rs"), &wt)
+        .unwrap();
+    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    // Shared files stay open to everyone.
+    assert!(
+        env.hook("agent-1", "pre-tool-use", edit("/repo/Cargo.lock"), &wt)
+            .is_none()
+    );
+    assert!(
+        env.hook("agent-2", "pre-tool-use", edit("/repo/Cargo.lock"), &wt)
+            .is_none()
+    );
+    assert!(!env.cli(&["lock"]).contains("Cargo.lock"));
+}
+
+#[test]
 fn ack_flow() {
     let env = Env::new("ack");
     env.mcp("agent-1", &[("inbox", json!({}))]);
