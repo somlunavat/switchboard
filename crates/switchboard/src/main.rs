@@ -1,6 +1,7 @@
 //! switchboard: one binary, one SQLite file, one MCP server for coordinating
 //! parallel coding agents.
 
+mod account;
 mod activity;
 mod attach;
 mod cli;

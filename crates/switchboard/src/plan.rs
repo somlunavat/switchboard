@@ -43,7 +43,7 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
     let bin = std::env::var("SWITCHBOARD_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
     let out = Command::new(&bin)
         .current_dir(&repo)
-        .args(["-p", &prompt(&o.goal, config.max_agents)])
+        .args(["-p", &prompt(&o.goal, config.max_agents())])
         .args(["--output-format", "json", "--json-schema", SCHEMA])
         .args([
             "--tools",
@@ -101,7 +101,7 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
         "\nqueued #{}–#{}: agents start on ready tasks now, up to {} at a time (max_agents).\nWatch them with `switchboard`; land their work with `switchboard land`.",
         all.iter().min().unwrap_or(&0),
         all.iter().max().unwrap_or(&0),
-        config.max_agents
+        config.max_agents()
     );
     Ok(())
 }
