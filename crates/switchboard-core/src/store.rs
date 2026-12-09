@@ -33,7 +33,7 @@ const VISIBLE: &str = "(m.to_agent = ?1 OR (m.to_agent LIKE 'topic:%' AND m.from
      AND m.created_at >= COALESCE((SELECT created_at FROM agents WHERE name = ?1), 0)))";
 
 const AGENT_SELECT: &str = "SELECT id, created_at, name, harness, worktree_path, branch, \
-     session_id, status, last_seen_at, pid FROM agents";
+     session_id, status, last_seen_at, pid, paused_until FROM agents";
 
 const LEASE_SELECT: &str =
     "SELECT id, created_at, resource, holder, exclusive, expires_at FROM leases";
@@ -193,10 +193,39 @@ impl Store {
     /// process so the watchdog does not mistake it for a crash.
     pub fn wake(&mut self, name: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE agents SET status = 'active', pid = NULL WHERE name = ?1",
+            "UPDATE agents SET status = 'active', pid = NULL, paused_until = NULL WHERE name = ?1",
             [name],
         )?;
         Ok(())
+    }
+
+    /// The plan's usage limit stopped `name`: idle until `until`, when the
+    /// daemon resumes it. Its tasks stay claimed, but its leases go, so
+    /// others are not blocked for hours. `pid` is the process that stopped
+    /// (None for an agent already idle). Returns false if there was
+    /// nothing to change.
+    pub fn pause_agent(&mut self, name: &str, pid: Option<i64>, until: i64) -> Result<bool> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle', pid = NULL, paused_until = ?3 \
+             WHERE name = ?1 AND paused_until IS NULL AND session_id IS NOT NULL \
+             AND ((status = 'active' AND pid = ?2) OR (status = 'idle' AND ?2 IS NULL))",
+            params![name, pid, until],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let released = tx.execute("DELETE FROM leases WHERE holder = ?1", [name])?;
+        event(
+            &tx,
+            now,
+            name,
+            "agent.paused",
+            json!({ "until": until, "released": released }),
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// An agent's process died while it was working: mark it failed, free
@@ -1040,6 +1069,7 @@ fn agent_row(r: &Row) -> rusqlite::Result<Agent> {
         status: r.get(7)?,
         last_seen_at: r.get(8)?,
         pid: r.get(9)?,
+        paused_until: r.get(10)?,
     })
 }
 

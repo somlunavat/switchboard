@@ -478,7 +478,7 @@ fn run(cli: Invocation) -> Result<()> {
         }
         Cmd::Status => {
             cli::print_status(&connect()?.get("status", Value::Null)?, |agent| {
-                let s = activity::spend(&harness::log_path(&home, agent));
+                let s = activity::usage(&harness::log_path(&home, agent));
                 (s.runs > 0).then_some(s.usd)
             });
             Ok(())

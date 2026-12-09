@@ -484,6 +484,64 @@ fn failed_agent_frees_its_work() {
 }
 
 #[test]
+fn usage_limit_pauses_an_agent_until_reset() {
+    let mut db = Db::new("pause");
+    let t = db.ok("human", "file_task", json!({"title": "long job"}));
+    db.ok("a1", "claim", json!({"id": t["id"]}));
+    db.ok("a1", "lease", json!({"resource": "path:src/**"}));
+    // No session yet: nothing to resume, so it cannot be paused.
+    db.store.set_agent_pid("a1", Some(4242)).unwrap();
+    assert!(
+        !db.store
+            .pause_agent("a1", Some(4242), 1_700_009_000)
+            .unwrap()
+    );
+    db.ok(
+        "a1",
+        "set_status",
+        json!({"status": "active", "session_id": "s1"}),
+    );
+
+    assert!(
+        !db.store
+            .pause_agent("a1", Some(1111), 1_700_009_000)
+            .unwrap(),
+        "stale pid"
+    );
+    assert!(
+        db.store
+            .pause_agent("a1", Some(4242), 1_700_009_000)
+            .unwrap()
+    );
+    assert!(
+        !db.store.pause_agent("a1", None, 1_700_009_000).unwrap(),
+        "only once"
+    );
+    let a = db.store.agent("a1").unwrap();
+    assert_eq!(
+        (a.status.as_str(), a.pid, a.paused_until),
+        ("idle", None, Some(1_700_009_000))
+    );
+    // Its task waits for it; its leases do not.
+    assert_eq!(
+        db.ok("human", "task_show", json!({"id": t["id"]}))["assignee"],
+        "a1"
+    );
+    db.ok("a2", "lease", json!({"resource": "path:src/lib.rs"}));
+    assert!(
+        db.store.take_new_messages().is_empty(),
+        "the daemon reports pauses"
+    );
+
+    db.store.wake("a1").unwrap();
+    let a = db.store.agent("a1").unwrap();
+    assert_eq!((a.status.as_str(), a.paused_until), ("active", None));
+    // An idle agent the limit stopped mid-turn pauses too.
+    db.ok("a1", "set_status", json!({"status": "idle"}));
+    assert!(db.store.pause_agent("a1", None, 1_700_020_000).unwrap());
+}
+
+#[test]
 fn reaped_agents_leave_status() {
     let mut db = Db::new("reap");
     let t = db.ok("human", "file_task", json!({"title": "small fix"}));

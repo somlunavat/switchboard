@@ -23,6 +23,8 @@ pub enum Entry {
     Tool(String),
     /// The end of a run.
     Result { ok: bool, turns: u64, cost_usd: f64 },
+    /// Where the account stands against its plan's usage limits.
+    Limit(Limit),
     /// A line that is not a stream-json event.
     Raw(String),
 }
@@ -56,6 +58,10 @@ pub fn parse(line: &str, worktree: Option<&str>) -> Vec<Entry> {
                 _ => None,
             })
             .collect(),
+        Some("rate_limit_event") => Limit::parse(&e["rate_limit_info"])
+            .map(Entry::Limit)
+            .into_iter()
+            .collect(),
         Some("result") => vec![Entry::Result {
             ok: e["subtype"] == "success" && e["is_error"] != true,
             turns: e["num_turns"].as_u64().unwrap_or(0),
@@ -64,6 +70,38 @@ pub fn parse(line: &str, worktree: Option<&str>) -> Vec<Entry> {
         Some(_) => Vec::new(),
         // JSON, but not an event: show it.
         None => vec![Entry::Raw(line.trim_end().to_owned())],
+    }
+}
+
+/// A `rate_limit_event`: the account's standing against its plan's usage
+/// windows, as the API reported it on the agent's latest request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limit {
+    /// The account is out of usage: requests are refused until `resets_at`.
+    pub rejected: bool,
+    /// When the binding window resets, in Unix seconds.
+    pub resets_at: Option<i64>,
+    /// How much of the five-hour and weekly windows is used, 0 to 1.
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+}
+
+impl Limit {
+    fn parse(info: &Value) -> Option<Self> {
+        let status = info["status"].as_str()?;
+        let window = |w: &str| info["unifiedWindows"][w]["utilization"].as_f64();
+        Some(Self {
+            rejected: status == "rejected",
+            resets_at: info["resetsAt"].as_i64(),
+            five_hour: window("five_hour"),
+            seven_day: window("seven_day"),
+        })
+    }
+
+    /// Refused at `now`: when the limit lifts, if it has not yet.
+    pub fn blocked_until(&self, now: i64) -> Option<i64> {
+        let until = self.resets_at?;
+        (self.rejected && until > now).then_some(until)
     }
 }
 
@@ -116,32 +154,38 @@ pub fn first_line(s: &str, max: usize) -> String {
     }
 }
 
-/// What an agent's runs have cost. Each run ends in a `result` event with
+/// What an agent's runs have used. Each run ends in a `result` event with
 /// that run's cost (resumed runs report their own, not a running total).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Spend {
+pub struct Usage {
     pub usd: f64,
     pub runs: u32,
+    /// The latest usage-limit report in the log.
+    pub limit: Option<Limit>,
 }
 
-impl Spend {
+impl Usage {
     fn add(&mut self, line: &str) {
         // Cheap test first: logs are mostly other events.
-        if !line.contains("\"result\"") {
+        if !line.contains("\"result\"") && !line.contains("\"rate_limit_event\"") {
             return;
         }
         for e in parse(line, None) {
-            if let Entry::Result { cost_usd, .. } = e {
-                self.usd += cost_usd;
-                self.runs += 1;
+            match e {
+                Entry::Result { cost_usd, .. } => {
+                    self.usd += cost_usd;
+                    self.runs += 1;
+                }
+                Entry::Limit(l) => self.limit = Some(l),
+                _ => {}
             }
         }
     }
 }
 
-/// Everything the agent logged at `log` has cost so far.
-pub fn spend(log: &Path) -> Spend {
-    let mut s = Spend::default();
+/// Everything the agent logged at `log` has used so far.
+pub fn usage(log: &Path) -> Usage {
+    let mut s = Usage::default();
     if let Ok(f) = File::open(log) {
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             s.add(&line);
@@ -154,11 +198,11 @@ pub fn spend(log: &Path) -> Spend {
 /// last look, so the dashboard can refresh it every second.
 #[derive(Default)]
 pub struct Meter {
-    seen: std::collections::HashMap<std::path::PathBuf, (u64, Spend)>,
+    seen: std::collections::HashMap<std::path::PathBuf, (u64, Usage)>,
 }
 
 impl Meter {
-    pub fn spend(&mut self, log: &Path) -> Spend {
+    pub fn usage(&mut self, log: &Path) -> Usage {
         let (offset, spend) = self.seen.entry(log.to_owned()).or_default();
         let Ok(mut f) = File::open(log) else {
             return *spend;
@@ -166,7 +210,7 @@ impl Meter {
         if f.metadata().is_ok_and(|m| m.len() < *offset) {
             // Truncated or replaced: start over.
             *offset = 0;
-            *spend = Spend::default();
+            *spend = Usage::default();
         }
         if f.seek(SeekFrom::Start(*offset)).is_err() {
             return *spend;
@@ -243,6 +287,15 @@ pub fn print(
                     "── run {} after {turns} turns, ${cost_usd:.2} ──\n",
                     if ok { "finished" } else { "failed" }
                 )?,
+                Entry::Limit(l) if l.rejected => writeln!(
+                    out,
+                    "── usage limit reached{} ──\n",
+                    l.resets_at.map_or(String::new(), |t| format!(
+                        ", resets at {}",
+                        switchboard_core::utc_hhmm(t)
+                    ))
+                )?,
+                Entry::Limit(_) => {}
                 Entry::Raw(l) => writeln!(out, "{l}")?,
             }
         }
@@ -302,13 +355,14 @@ setup: npm ci
             "{out}"
         );
         assert!(latest(Path::new("/nonexistent"), None).is_none());
-        let one = Spend {
+        let one = Usage {
             usd: 0.4213,
             runs: 1,
+            limit: None,
         };
-        assert_eq!(spend(&log), one);
+        assert_eq!(usage(&log), one);
         let mut meter = Meter::default();
-        assert_eq!(meter.spend(&log), one);
+        assert_eq!(meter.usage(&log), one);
         // Appended runs add up; a partly written line waits.
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         use std::io::Write as _;
@@ -321,7 +375,7 @@ setup: npm ci
             .as_bytes(),
         )
         .unwrap();
-        let two = meter.spend(&log);
+        let two = meter.usage(&log);
         assert_eq!(two.runs, 2);
         assert!((two.usd - 0.5213).abs() < 1e-9);
         f.write_all(
@@ -332,8 +386,40 @@ setup: npm ci
             .as_bytes(),
         )
         .unwrap();
-        assert_eq!(meter.spend(&log).runs, 3);
-        assert_eq!(spend(&log).runs, 3);
+        assert_eq!(meter.usage(&log).runs, 3);
+        assert_eq!(usage(&log).runs, 3);
         let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn usage_limit_reports() {
+        let event = |status: &str, resets: i64| {
+            format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":{resets},"rateLimitType":"five_hour","unifiedWindows":{{"five_hour":{{"utilization":0.97,"resetsAt":{resets},"status":"{status}"}},"seven_day":{{"utilization":0.4}}}}}}}}"#
+            )
+        };
+        let log = std::env::temp_dir().join(format!("sb-limit-{}.log", std::process::id()));
+        let mut meter = Meter::default();
+        std::fs::write(&log, format!("{}\n", event("allowed", 2000))).unwrap();
+        let l = meter.usage(&log).limit.unwrap();
+        assert_eq!(
+            (l.rejected, l.five_hour, l.seven_day),
+            (false, Some(0.97), Some(0.4))
+        );
+        assert_eq!(l.blocked_until(1000), None);
+
+        // The latest report wins.
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{}", event("rejected", 2000)).unwrap();
+        let l = meter.usage(&log).limit.unwrap();
+        assert_eq!(l.blocked_until(1000), Some(2000));
+        assert_eq!(l.blocked_until(2000), None, "lifted at the reset");
+
+        let mut out = Vec::new();
+        print(&log, None, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "── usage limit reached, resets at 00:33 UTC ──\n\n");
+        let _ = std::fs::remove_file(&log);
     }
 }
