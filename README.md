@@ -191,6 +191,16 @@ Agents' tools call them leases; the human CLI calls them locks.
 
 Hooks never block the human.
 
+## Cost and budgets
+
+Each headless run ends with Claude Code reporting what it cost. `switchboard
+status` and the dashboard show each agent's total, and the dashboard header
+shows everyone's. Set `[budget] per_agent_usd` in `.switchboard.toml` to cap
+it. An agent that reaches the cap finishes the run it is in, and then isn't
+resumed: not by mail, and not by mail waiting in its Stop hook. You get one
+`blocked` message saying so. To let it continue, raise the cap and message
+it, or attach to it.
+
 ## Conflicts
 
 Every minute (`SWITCHBOARD_CONFLICT_SECS`; `0` turns it off), the daemon

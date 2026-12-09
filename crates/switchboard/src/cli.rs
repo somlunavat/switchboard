@@ -140,17 +140,19 @@ pub fn print_leases(leases: &[Lease]) {
     }
 }
 
-pub fn print_status(s: &Status) {
+/// `spent` gives an agent's spend in USD, when it has run.
+pub fn print_status(s: &Status, spent: impl Fn(&str) -> Option<f64>) {
     println!("agents");
     if s.agents.is_empty() {
         println!("  none");
     }
     for a in &s.agents {
         println!(
-            "  {:<12} {:<7} {:<24} seen {}",
+            "  {:<12} {:<7} {:<24} {:>7}  seen {}",
             a.name,
             a.status,
             a.branch.as_deref().unwrap_or("-"),
+            spent(&a.name).map_or(String::new(), |usd| format!("${usd:.2}")),
             ago(s.now, a.last_seen_at)
         );
     }

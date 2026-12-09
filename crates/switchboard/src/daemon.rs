@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchboard_core::api::{Request, Response, dispatch};
-use switchboard_core::model::{Agent, AgentStatus, Message};
+use switchboard_core::model::{Agent, AgentStatus, Kind, Message, SendArgs};
 use switchboard_core::{HUMAN, Result as CoreResult, Store};
 
 use crate::config::Config;
@@ -38,6 +38,10 @@ const DEFAULT_CONFLICT_SECS: u64 = 60;
 
 struct Shared {
     home: PathBuf,
+    /// The repository's main checkout, resolved once: the daemon's working
+    /// directory may be a worktree that is later removed. None when the
+    /// daemon runs outside a repository (SWITCHBOARD_HOME set elsewhere).
+    repo: Option<PathBuf>,
     store: Mutex<Store>,
     /// Signalled whenever mail is committed; paired with `store`.
     mail: Condvar,
@@ -70,8 +74,13 @@ pub fn run(home: &Path) -> Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     eprintln!("switchboard: listening on {}", sock.display());
 
+    let repo = paths::main_checkout();
+    if let Err(e) = &repo {
+        eprintln!("switchboard: not in a repository, so no conflict checks or budgets: {e:#}");
+    }
     let shared = Arc::new(Shared {
         home: home.to_owned(),
+        repo: repo.ok(),
         store: Mutex::new(store),
         mail: Condvar::new(),
         notifier: notify::start(),
@@ -104,10 +113,8 @@ pub fn run(home: &Path) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CONFLICT_SECS);
-    // Resolved once: the daemon's working directory may be a worktree that
-    // is later removed.
-    match paths::main_checkout() {
-        Ok(repo) if every > 0 => {
+    match shared.repo.clone() {
+        Some(repo) if every > 0 => {
             let shared = shared.clone();
             // Its own thread: git on large repositories must not delay the
             // process watchdog.
@@ -118,8 +125,7 @@ pub fn run(home: &Path) -> Result<()> {
                 }
             });
         }
-        Ok(_) => {}
-        Err(e) => eprintln!("switchboard: conflict detection off: {e:#}"),
+        _ => {}
     }
     for stream in listener.incoming() {
         match stream {
@@ -196,6 +202,9 @@ impl Shared {
             return;
         }
         let resume = self.wake_idle(&mut store, &fresh);
+        // Waking can itself send mail (budget notices): deliver that too.
+        let more = store.take_new_messages();
+        let fresh: Vec<Message> = fresh.into_iter().chain(more).collect();
         drop(store);
         self.mail.notify_all();
         for msg in fresh {
@@ -275,6 +284,29 @@ impl Shared {
         }
     }
 
+    /// The notice for the human if `agent` has spent its budget
+    /// (`[budget] per_agent_usd`), None while it may go on working.
+    fn over_budget(&self, agent: &str) -> Option<SendArgs> {
+        let cap = Config::load(self.repo.as_ref()?)
+            .ok()?
+            .budget
+            .per_agent_usd?;
+        let spent = crate::activity::spend(&harness::log_path(&self.home, agent));
+        (spent.usd >= cap).then(|| SendArgs {
+            to: HUMAN.to_owned(),
+            subject: format!("{agent} reached its ${cap:.2} budget"),
+            body: format!(
+                "{agent} has spent ${:.2} over {} runs, so it is not resumed. To let it go \
+                 on, raise [budget] per_agent_usd in .switchboard.toml and send it a \
+                 message, or `switchboard attach {agent}` to take over yourself.",
+                spent.usd, spent.runs
+            ),
+            kind: Kind::Blocked,
+            idempotency_key: Some(format!("budget:{agent}:{cap}")),
+            ..Default::default()
+        })
+    }
+
     /// Tell agents whose work collides, and the human when committed work
     /// will conflict. Each finding is reported once (see `Finding::messages`).
     fn check_conflicts(self: &Arc<Self>, repo: &Path) {
@@ -316,7 +348,15 @@ impl Shared {
 
     /// Block until `agent` has mail it has not seen, or the timeout passes.
     /// Returns that mail, marked read (the Stop hook shows it in full).
-    fn wait_mail(&self, agent: &str, timeout_secs: u64) -> CoreResult<Value> {
+    fn wait_mail(self: &Arc<Self>, agent: &str, timeout_secs: u64) -> CoreResult<Value> {
+        // Over budget: let the session end now instead of handing it more work.
+        if let Some(notice) = self.over_budget(agent) {
+            let mut store = self.lock();
+            store.touch_agent(agent)?;
+            store.send(agent, notice)?;
+            self.after_commit(store);
+            return Ok(json!([]));
+        }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut store = self.lock();
         store.touch_agent(agent)?;
@@ -346,6 +386,13 @@ impl Shared {
                 continue;
             };
             if agent.status != AgentStatus::Idle || agent.session_id.is_none() {
+                continue;
+            }
+            if let Some(notice) = self.over_budget(&agent.name) {
+                // Leave it idle; the human decides. Sent once per budget.
+                if let Err(e) = store.send(&agent.name, notice) {
+                    eprintln!("switchboard: could not send a budget notice: {e}");
+                }
                 continue;
             }
             if store.wake(&agent.name).is_ok() {

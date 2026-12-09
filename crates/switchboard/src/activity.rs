@@ -116,6 +116,73 @@ pub fn first_line(s: &str, max: usize) -> String {
     }
 }
 
+/// What an agent's runs have cost. Each run ends in a `result` event with
+/// that run's cost (resumed runs report their own, not a running total).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spend {
+    pub usd: f64,
+    pub runs: u32,
+}
+
+impl Spend {
+    fn add(&mut self, line: &str) {
+        // Cheap test first: logs are mostly other events.
+        if !line.contains("\"result\"") {
+            return;
+        }
+        for e in parse(line, None) {
+            if let Entry::Result { cost_usd, .. } = e {
+                self.usd += cost_usd;
+                self.runs += 1;
+            }
+        }
+    }
+}
+
+/// Everything the agent logged at `log` has cost so far.
+pub fn spend(log: &Path) -> Spend {
+    let mut s = Spend::default();
+    if let Ok(f) = File::open(log) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            s.add(&line);
+        }
+    }
+    s
+}
+
+/// Tracks spend across many logs, reading only what was appended since the
+/// last look, so the dashboard can refresh it every second.
+#[derive(Default)]
+pub struct Meter {
+    seen: std::collections::HashMap<std::path::PathBuf, (u64, Spend)>,
+}
+
+impl Meter {
+    pub fn spend(&mut self, log: &Path) -> Spend {
+        let (offset, spend) = self.seen.entry(log.to_owned()).or_default();
+        let Ok(mut f) = File::open(log) else {
+            return *spend;
+        };
+        if f.metadata().is_ok_and(|m| m.len() < *offset) {
+            // Truncated or replaced: start over.
+            *offset = 0;
+            *spend = Spend::default();
+        }
+        if f.seek(SeekFrom::Start(*offset)).is_err() {
+            return *spend;
+        }
+        let mut r = BufReader::new(f);
+        let mut line = String::new();
+        // Only whole lines: a partly written one is read next time.
+        while r.read_line(&mut line).is_ok_and(|n| n > 0) && line.ends_with('\n') {
+            *offset += line.len() as u64;
+            spend.add(&line);
+            line.clear();
+        }
+        *spend
+    }
+}
+
 /// The agent's latest text or tool call, from the end of its log.
 pub fn latest(log: &Path, worktree: Option<&str>) -> Option<String> {
     let mut f = File::open(log).ok()?;
@@ -235,6 +302,38 @@ setup: npm ci
             "{out}"
         );
         assert!(latest(Path::new("/nonexistent"), None).is_none());
+        let one = Spend {
+            usd: 0.4213,
+            runs: 1,
+        };
+        assert_eq!(spend(&log), one);
+        let mut meter = Meter::default();
+        assert_eq!(meter.spend(&log), one);
+        // Appended runs add up; a partly written line waits.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        use std::io::Write as _;
+        f.write_all(
+            concat!(
+                r#"{"type":"result","subtype":"success","num_turns":2,"total_cost_usd":0.1}"#,
+                "\n",
+                r#"{"type":"result","#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let two = meter.spend(&log);
+        assert_eq!(two.runs, 2);
+        assert!((two.usd - 0.5213).abs() < 1e-9);
+        f.write_all(
+            concat!(
+                r#""subtype":"success","num_turns":1,"total_cost_usd":0.05}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(meter.spend(&log).runs, 3);
+        assert_eq!(spend(&log).runs, 3);
         let _ = std::fs::remove_file(log);
     }
 }
