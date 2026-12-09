@@ -9,6 +9,7 @@ use switchboard_core::HUMAN;
 use switchboard_core::model::{Agent, Task};
 
 use crate::client::Client;
+use crate::config::Config;
 use crate::deps::{self, Shared};
 use crate::harness::{self, Launch, Permissions, Saved};
 use crate::paths;
@@ -16,7 +17,8 @@ use crate::paths;
 pub struct Options {
     pub task: String,
     pub name: Option<String>,
-    pub base: String,
+    /// Commit or branch to start from (default: the config's base, else HEAD).
+    pub base: Option<String>,
     pub harness: String,
     pub interactive: bool,
     /// Permission presets: auto, none, edit, git, gh, test.
@@ -172,8 +174,20 @@ fn start(
         .as_deref()
         .context("agent has no worktree")?;
     let branch = agent.branch.as_deref().context("agent has no branch")?;
-    paths::git(None, &["worktree", "add", "-b", branch, wt, &o.base])
+    let config = Config::current()?;
+    let base = o
+        .base
+        .as_deref()
+        .or(config.base.as_deref())
+        .unwrap_or("HEAD");
+    paths::git(None, &["worktree", "add", "-b", branch, wt, base])
         .with_context(|| format!("could not create worktree {wt}"))?;
+    if let Err(e) = prepare(home, agent, Path::new(wt), &config) {
+        // Leave nothing half-made behind: the task goes back via spawn_abort.
+        let _ = paths::git(None, &["worktree", "remove", "--force", wt]);
+        let _ = paths::git(None, &["branch", "-D", branch]);
+        return Err(e);
+    }
     harness.install_hooks(Path::new(wt))?;
     let shared = if o.fresh_deps {
         Vec::new()
@@ -187,7 +201,7 @@ fn start(
     };
     harness::save(home, &agent.name, &saved)?;
 
-    let prompt = prompt(agent, task, branch, publish);
+    let prompt = prompt(agent, task, branch, publish, config.test.as_deref());
     let launch = Launch {
         home,
         agent,
@@ -233,6 +247,37 @@ fn start(
     Ok(())
 }
 
+/// Run the config's setup command in a new worktree, output to the agent's
+/// log, so the agent starts with dependencies in place.
+fn prepare(home: &Path, agent: &Agent, wt: &Path, config: &Config) -> Result<()> {
+    let Some(setup) = &config.setup else {
+        return Ok(());
+    };
+    let log = harness::log_path(home, &agent.name);
+    std::fs::create_dir_all(log.parent().context("log has no parent")?)?;
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)?;
+    let started = std::time::Instant::now();
+    let status = std::process::Command::new("sh")
+        .args(["-c", setup])
+        .current_dir(wt)
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .status()
+        .with_context(|| format!("could not run setup `{setup}`"))?;
+    if !status.success() {
+        bail!("setup `{setup}` failed ({status}); see {}", log.display());
+    }
+    println!(
+        "  setup:    {setup} ({:.1}s)",
+        started.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
 fn describe(p: &Permissions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if p.edit {
@@ -246,7 +291,13 @@ fn describe(p: &Permissions) -> String {
     }
 }
 
-fn prompt(agent: &Agent, task: &Task, branch: &str, publish: Publish) -> String {
+fn prompt(
+    agent: &Agent,
+    task: &Task,
+    branch: &str,
+    publish: Publish,
+    test: Option<&str>,
+) -> String {
     let mut p = format!(
         "You are {}, one of several coding agents working in parallel. \
          Your task is #{}: {}\n",
@@ -260,6 +311,11 @@ fn prompt(agent: &Agent, task: &Task, branch: &str, publish: Publish) -> String 
          switchboard MCP tools: lease paths before editing shared areas, message other agents \
          or `human` when you need something, and file_task for work you discover.\n\n"
     ));
+    if let Some(test) = test {
+        p.push_str(&format!(
+            "Before you finish, run `{test}` and make sure it passes; work only lands when it does.\n\n"
+        ));
+    }
     p.push_str(match publish {
         Publish::PullRequest => {
             "When you finish, commit, push your branch and open a pull request with `gh pr \
@@ -326,11 +382,14 @@ mod tests {
         let task: Task = serde_json::from_value(json!({"id": 3, "created_at": 0, "updated_at": 0,
             "title": "t", "status": "claimed", "filed_by": "human"}))
         .unwrap();
-        let p = |m| prompt(&agent, &task, "switchboard/agent-1", m);
+        let p = |m| prompt(&agent, &task, "switchboard/agent-1", m, None);
         assert!(p(Publish::PullRequest).contains("`gh pr create`"));
         assert!(
             p(Publish::Local).contains("no git remote") && p(Publish::Local).contains("commit sha")
         );
         assert!(p(Publish::Push).contains("the human will"));
+        assert!(!p(Publish::Local).contains("Before you finish"));
+        let with_test = prompt(&agent, &task, "b", Publish::Local, Some("cargo test"));
+        assert!(with_test.contains("run `cargo test` and make sure it passes"));
     }
 }
