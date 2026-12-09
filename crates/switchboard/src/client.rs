@@ -9,12 +9,25 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use switchboard_core::api::{Request, Response};
 
 use crate::paths;
+
+/// The daemon handled the request and refused it, as opposed to the
+/// connection failing.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 pub struct Client {
     reader: BufReader<UnixStream>,
@@ -25,7 +38,17 @@ pub struct Client {
 impl Client {
     /// Connect as `agent`, starting the daemon on demand.
     pub fn connect(home: &Path, agent: &str) -> Result<Self> {
-        let stream = connect_or_start(home)?;
+        Self::from_stream(connect_or_start(home)?, agent)
+    }
+
+    /// Connect as `agent` only if the daemon is already running.
+    pub fn attach(home: &Path, agent: &str) -> Result<Self> {
+        let stream = UnixStream::connect(paths::socket(home))
+            .context("the switchboard daemon is not running")?;
+        Self::from_stream(stream, agent)
+    }
+
+    fn from_stream(stream: UnixStream, agent: &str) -> Result<Self> {
         Ok(Self {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
@@ -52,9 +75,7 @@ impl Client {
         if resp.ok {
             Ok(resp.result)
         } else {
-            Err(anyhow!(
-                resp.error.unwrap_or_else(|| "unknown error".into())
-            ))
+            Err(Refused(resp.error.unwrap_or_else(|| "unknown error".into())).into())
         }
     }
 

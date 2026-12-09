@@ -10,6 +10,7 @@ mod mcp;
 mod notify;
 mod paths;
 mod spawn;
+mod tui;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -98,6 +99,9 @@ enum Cmd {
     },
     /// Agents, open tasks, leases and recent events.
     Status,
+    /// Live terminal dashboard: watch agents, read and answer mail, file and
+    /// spawn tasks.
+    Ui,
 }
 
 #[derive(Subcommand)]
@@ -313,6 +317,12 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        Cmd::Ui => {
+            if !std::io::stdout().is_terminal() {
+                anyhow::bail!("switchboard ui needs a terminal; use switchboard status instead");
+            }
+            tui::run(&home, &me)
         }
         Cmd::Status => {
             cli::print_status(&connect()?.get("status", Value::Null)?);
