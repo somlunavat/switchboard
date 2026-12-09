@@ -525,3 +525,65 @@ fn reap_removes_merged_agents_only() {
     assert!(run(&["reap", "agent-2"]).contains("agent-2: not found (or already reaped)"));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Agents pay for every byte of a tool result on every turn. These budgets
+/// hold a typical load (5 messages, 5 tasks, 2 leases) to the shaped sizes.
+#[test]
+fn agent_payloads_stay_within_budget() {
+    let env = Env::new("budget");
+    env.mcp("a1", &[("inbox", json!({}))]);
+    for i in 0..5 {
+        env.cli(&[
+            "task",
+            "add",
+            &format!("Implement feature number {i} in the parser module"),
+        ]);
+    }
+    let body = "Should we use WAL mode or rollback journal for the cache database? ".repeat(2);
+    let sends: Vec<(&str, Value)> = (0..5)
+        .map(|i| {
+            (
+                "send",
+                json!({"to": "a1", "subject": format!("Question {i} about the cache layer"),
+                            "body": body, "kind": "question"}),
+            )
+        })
+        .collect();
+    env.mcp("a2", &sends);
+    env.mcp(
+        "a1",
+        &[
+            ("claim", json!({"id": 1})),
+            ("lease", json!({"resource": "path:src/**"})),
+            ("lease", json!({"resource": "path:docs/**"})),
+        ],
+    );
+
+    let r = env.mcp("a1", &[("inbox", json!({})), ("tasks_ready", json!({}))]);
+    let (inbox, ready) = (r[0].1.to_string(), r[1].1.to_string());
+    assert!(
+        !inbox.contains("created_at") && !inbox.contains("\"read\""),
+        "{inbox}"
+    );
+    assert!(
+        inbox.len() <= 1250,
+        "inbox is {} bytes: {inbox}",
+        inbox.len()
+    );
+    assert!(
+        ready.len() <= 450,
+        "tasks_ready is {} bytes: {ready}",
+        ready.len()
+    );
+
+    let start = env
+        .hook("a1", "session-start", json!({"session_id": "s1"}), &[])
+        .unwrap()
+        .to_string();
+    assert!(start.contains("2 more, see `inbox`"), "{start}");
+    assert!(
+        start.len() <= 620,
+        "session_start is {} bytes: {start}",
+        start.len()
+    );
+}
