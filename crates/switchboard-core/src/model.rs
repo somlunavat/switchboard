@@ -352,6 +352,12 @@ pub struct PathArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct IdsArgs {
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditArgs {
     pub path: String,
     /// Lock the file for the editor if nobody holds it.

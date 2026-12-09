@@ -88,6 +88,21 @@ To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
 or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
 
+## Planning and scheduling
+
+```sh
+switchboard plan "add CSV export to the reports page"   # -- --model opus to choose the model
+```
+
+Claude reads the repository, with read-only tools, and splits the goal into
+tasks that touch separate files, each with a brief the agent can follow on
+its own, plus the dependencies between them. You see the plan and approve it
+(or pass `--yes`). The tasks are then filed and queued. The daemon starts an
+agent on each queued task once it's ready, keeping at most `max_agents`
+working. When one finishes, the next ready task starts. `switchboard task
+add --queue` or `switchboard task queue <ids>` queues tasks of your own. A
+task whose agent can't be started leaves the queue, and you're told why.
+
 ## Landing work
 
 ```sh

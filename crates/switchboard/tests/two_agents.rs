@@ -1276,3 +1276,109 @@ fn land_with_a_remote_pushes_for_the_pull_request() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plan_queues_tasks_and_the_scheduler_respects_limits() {
+    let env = Env::new("plan");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".switchboard.toml"), "max_agents = 2\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // The planner answers with structured output; as an agent it just exits.
+    let plan = json!({"type": "result", "subtype": "success", "is_error": false,
+        "total_cost_usd": 0.02, "structured_output": {"tasks": [
+            {"key": "a", "title": "Build A", "body": "A body", "depends_on": []},
+            {"key": "c", "title": "Build C on A", "body": "", "depends_on": ["a"]},
+            {"key": "b", "title": "Build B", "body": "", "depends_on": []}]}});
+    let fake = base.join("claude");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\ncase \"$*\" in *--json-schema*) echo '{plan}';; esac\nexit 0\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .env("SWITCHBOARD_SCHEDULE_SECS", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let wait_for = |what: &dyn Fn(&str) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = run(&["status"]);
+            if what(&status) || std::time::Instant::now() > deadline {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // Rows of the agents section (events mention branches too).
+    let agents = |s: &str| {
+        s.lines()
+            .filter(|l| l.starts_with("  agent-") && l.contains(" seen "))
+            .count()
+    };
+
+    // Without --yes and without a terminal, nothing is queued.
+    let out = run(&["plan", "build it"]);
+    assert!(
+        out.contains("1. Build A") && out.contains("2. Build C on A  (after 1)"),
+        "{out}"
+    );
+    assert!(out.contains("rerun with --yes"));
+    assert!(run(&["task", "list"]).contains("no tasks"));
+
+    let out = run(&["plan", "build it", "--yes"]);
+    assert!(out.contains("queued #1–#3"), "{out}");
+    // A and B start; C waits for A even though a slot is free after A.
+    let status = wait_for(&|s| agents(s) == 2);
+    assert_eq!(agents(&status), 2, "{status}");
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        agents(&run(&["status"])),
+        2,
+        "max_agents is 2 and C is not ready"
+    );
+    let tasks = run(&["task", "list", "--all"]);
+    let a = tasks.lines().find(|l| l.contains("Build A")).unwrap();
+    let a_agent = a
+        .split_whitespace()
+        .find(|w| w.starts_with("agent-"))
+        .unwrap()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    let r = env.mcp(a_agent, &[("done", json!({"summary": "built A"}))]);
+    assert!(!r[0].0, "{a_agent} done: {}", r[0].1);
+    let status = wait_for(&|s| agents(s) == 3);
+    assert_eq!(agents(&status), 3, "C starts once A is done: {status}");
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

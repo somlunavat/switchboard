@@ -516,6 +516,48 @@ impl Store {
         get_task(&self.conn, id)
     }
 
+    /// Queue open tasks for the scheduler, which starts an agent on each as
+    /// it becomes ready and a slot frees up. Returns how many were queued.
+    pub fn queue(&mut self, ids: &[i64]) -> Result<usize> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for &id in ids {
+            let task = get_task(&tx, id)?;
+            if task.status != TaskStatus::Open {
+                return Err(Error::Invalid(format!(
+                    "task #{id} is {}; only open tasks can be queued",
+                    task.status
+                )));
+            }
+            n += tx.execute(
+                "INSERT OR IGNORE INTO queue (task_id, queued_at) VALUES (?1, ?2)",
+                params![id, now],
+            )?;
+        }
+        event(&tx, now, HUMAN, "task.queued", json!({ "ids": ids }))?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Take `id` off the queue, e.g. because an agent could not be started.
+    pub fn unqueue(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM queue WHERE task_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Queued tasks that are ready to start, oldest first.
+    pub fn queued_ready(&self) -> Result<Vec<Task>> {
+        query_tasks(
+            &self.conn,
+            &format!(
+                "{TASK_SELECT} WHERE t.id IN (SELECT task_id FROM queue) AND {READY} ORDER BY t.id"
+            ),
+            [],
+        )
+    }
+
     pub fn tasks(&self, a: &TaskListArgs) -> Result<Vec<Task>> {
         let filter = if a.ready {
             READY.to_owned()
