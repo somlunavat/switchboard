@@ -228,6 +228,16 @@ impl Store {
         Ok(true)
     }
 
+    /// How many agents have failed while holding task `id`.
+    pub fn task_failures(&self, id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM events WHERE kind = 'agent.failed' \
+             AND EXISTS (SELECT 1 FROM json_each(data, '$.reopened') WHERE value = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// An agent's session ended normally but its Stop hook did not mark it
     /// idle (the hook was cut short, e.g. by its timeout). Mark it idle, so
     /// mail resumes it, with its task and leases as they were. Returns
