@@ -9,6 +9,7 @@ use switchboard_core::HUMAN;
 use switchboard_core::model::{Agent, Task};
 
 use crate::client::Client;
+use crate::deps::{self, Shared};
 use crate::harness::{self, Launch, Permissions, Saved};
 use crate::paths;
 
@@ -20,6 +21,9 @@ pub struct Options {
     pub interactive: bool,
     /// Permission presets: auto, none, edit, git, gh, test.
     pub allow: Vec<String>,
+    /// Install dependencies from scratch instead of cloning the main
+    /// checkout's gitignored dependency directories.
+    pub fresh_deps: bool,
     pub args: Vec<String>,
 }
 
@@ -171,6 +175,11 @@ fn start(
     paths::git(None, &["worktree", "add", "-b", branch, wt, &o.base])
         .with_context(|| format!("could not create worktree {wt}"))?;
     harness.install_hooks(Path::new(wt))?;
+    let shared = if o.fresh_deps {
+        Vec::new()
+    } else {
+        deps::share(&paths::main_checkout()?, Path::new(wt))
+    };
     let publish = Publish::detect();
     let saved = Saved {
         args: o.args.clone(),
@@ -201,6 +210,14 @@ fn start(
                 Publish::Local => "local commits (no git remote)",
             }
         );
+        for s in &shared {
+            match s {
+                Shared::Cloned(d) => println!("  deps:     {d} cloned from the main checkout"),
+                Shared::Unsupported(d) => println!(
+                    "  deps:     {d} not shared (this filesystem cannot clone); the agent installs its own"
+                ),
+            }
+        }
     }
     // The watchdog fails agents whose process dies. An interactive launch
     // execs in place, so this process's pid becomes the harness's.

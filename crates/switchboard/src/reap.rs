@@ -157,10 +157,11 @@ fn busy(status: &Status, a: &Agent) -> Option<String> {
 
 /// The branch checked out in the repository's main worktree.
 fn main_branch() -> Result<String> {
-    let common = paths::git_common_dir()?;
-    let main = common.parent().context("git directory has no parent")?;
-    paths::git(Some(main), &["rev-parse", "--abbrev-ref", "HEAD"])
-        .context("could not tell the base branch; pass --base")
+    paths::git(
+        Some(&paths::main_checkout()?),
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    )
+    .context("could not tell the base branch; pass --base")
 }
 
 fn branch_exists(branch: &str) -> bool {
