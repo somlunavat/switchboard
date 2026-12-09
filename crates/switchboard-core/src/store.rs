@@ -637,10 +637,11 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO leases (created_at, resource, holder, exclusive, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(resource, holder) DO UPDATE SET \
-             exclusive = excluded.exclusive, expires_at = excluded.expires_at",
-            params![now, key, holder, a.exclusive, now + ttl],
+            "INSERT INTO leases (created_at, resource, holder, exclusive, expires_at, ttl_secs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(resource, holder) DO UPDATE SET \
+             exclusive = excluded.exclusive, expires_at = excluded.expires_at, \
+             ttl_secs = excluded.ttl_secs",
+            params![now, key, holder, a.exclusive, now + ttl, ttl],
         )?;
         event(
             &tx,
@@ -654,6 +655,26 @@ impl Store {
             .ok_or_else(|| Error::NotFound("lease vanished".into()))?;
         tx.commit()?;
         Ok(lease)
+    }
+
+    /// Extend `holder`'s live leases by their own length once less than half
+    /// of it remains, while the holder is active. Activity implies intent;
+    /// idle, done and failed agents stop renewing and their leases lapse.
+    /// Returns how many were renewed.
+    pub fn renew_leases(&mut self, holder: &str) -> Result<usize> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE leases SET expires_at = ?2 + ttl_secs \
+             WHERE holder = ?1 AND expires_at > ?2 AND (expires_at - ?2) * 2 < ttl_secs \
+             AND EXISTS (SELECT 1 FROM agents WHERE name = ?1 AND status = 'active')",
+            params![holder, now],
+        )?;
+        if n > 0 {
+            event(&tx, now, holder, "lease.renewed", json!({ "count": n }))?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Release one lease, or every lease `holder` has.
