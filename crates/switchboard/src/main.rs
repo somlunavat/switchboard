@@ -478,10 +478,27 @@ fn run(cli: Invocation) -> Result<()> {
             tui::run(&home, &me)
         }
         Cmd::Status => {
-            cli::print_status(&connect()?.get("status", Value::Null)?, |agent| {
-                let s = activity::usage(&harness::log_path(&home, agent));
-                (s.runs > 0).then_some(s.usd)
-            });
+            let status: switchboard_core::model::Status = connect()?.get("status", Value::Null)?;
+            let usages: std::collections::HashMap<
+                String,
+                (std::time::SystemTime, activity::Usage),
+            > = status
+                .agents
+                .iter()
+                .map(|a| {
+                    let log = harness::log_path(&home, &a.name);
+                    let at = std::fs::metadata(&log)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (a.name.clone(), (at, activity::usage(&log)))
+                })
+                .collect();
+            let window = activity::window(&usages.values().copied().collect::<Vec<_>>());
+            cli::print_status(
+                &status,
+                |agent| usages.get(agent).map(|u| u.1).filter(|u| u.runs > 0),
+                window,
+            );
             Ok(())
         }
         Cmd::Plan { goal, yes, args } => {

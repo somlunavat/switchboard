@@ -41,7 +41,7 @@ max_agents = 3           # default follows your Claude plan: Pro 2, Max 3, Ultra
 shared = ["Cargo.lock", "package.json"]   # never locked automatically
 
 [budget]
-per_agent_usd = 5.0
+per_agent_tokens = 5000000   # or per_agent_usd = 5.0
 ```
 
 Any command starts the daemon on demand. State lives
@@ -228,15 +228,20 @@ Agents' tools call them leases; the human CLI calls them locks.
 
 Hooks never block the human.
 
-## Cost and budgets
+## Usage and budgets
 
-Each headless run ends with Claude Code reporting what it cost. `switchboard
-status` and the dashboard show each agent's total, and the dashboard header
-shows everyone's. Set `[budget] per_agent_usd` in `.switchboard.toml` to cap
-it. An agent that reaches the cap finishes the run it is in, and then isn't
-resumed: not by mail, and not by mail waiting in its Stop hook. You get one
-`blocked` message saying so. To let it continue, raise the cap and message
-it, or attach to it.
+Each headless run ends with Claude Code reporting the tokens it used.
+`switchboard status` shows each agent's total and the plan's usage windows
+from the latest report, e.g. `5h 25% · week 26% · resets 14:00 UTC`; the
+dashboard shows the same. Dollar figures (`~$0.42`) are what the tokens would
+cost at API list prices: on a subscription they are an estimate, not a
+charge, and what runs out is the usage window.
+
+Set a cap per agent in `.switchboard.toml` with `[budget] per_agent_tokens`
+(cache reads included) or `per_agent_usd`. An agent that reaches it finishes
+the run it is in and then isn't resumed: not by mail, and not by mail
+waiting in its Stop hook. You get one `blocked` message saying so. To let it
+continue, raise the cap and message it, or attach to it.
 
 ## Usage limits
 

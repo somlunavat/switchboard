@@ -156,8 +156,10 @@ struct App {
     events: Vec<LogEvent>,
     /// Each working agent's latest text or tool call, from its log.
     activity: HashMap<String, String>,
-    /// Each agent's spend so far, in USD, from its log.
-    spend: HashMap<String, f64>,
+    /// What each agent has used so far, from its log.
+    spend: HashMap<String, crate::activity::Usage>,
+    /// The plan's usage windows, from the newest report in any log.
+    window: Option<String>,
     meter: crate::activity::Meter,
     focus: Pane,
     selected: [usize; 4],
@@ -178,6 +180,7 @@ impl App {
             events: Vec::new(),
             activity: HashMap::new(),
             spend: HashMap::new(),
+            window: None,
             meter: crate::activity::Meter::default(),
             focus: Pane::Agents,
             selected: [0; 4],
@@ -223,15 +226,27 @@ impl App {
                     })
                     .collect();
                 let meter = &mut self.meter;
-                self.spend = self
+                let usages: Vec<(String, std::time::SystemTime, crate::activity::Usage)> = self
                     .agents
                     .iter()
                     .map(|a| {
                         let log = crate::harness::log_path(&conn.home, &a.name);
-                        (a.name.clone(), meter.usage(&log))
+                        let at = std::fs::metadata(&log)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        (a.name.clone(), at, meter.usage(&log))
                     })
-                    .filter(|(_, s)| s.runs > 0)
-                    .map(|(n, s)| (n, s.usd))
+                    .collect();
+                self.window = crate::activity::window(
+                    &usages
+                        .iter()
+                        .map(|(_, at, u)| (*at, *u))
+                        .collect::<Vec<_>>(),
+                );
+                self.spend = usages
+                    .into_iter()
+                    .filter(|(_, _, u)| u.runs > 0)
+                    .map(|(n, _, u)| (n, u))
                     .collect();
                 self.offline = None;
             }
@@ -601,6 +616,13 @@ impl App {
                 })),
             ]),
             field("branch", a.branch.as_deref().unwrap_or("-")),
+            field(
+                "usage",
+                &self
+                    .spend
+                    .get(&a.name)
+                    .map_or("-".into(), crate::activity::usage_cell),
+            ),
             field("worktree", a.worktree_path.as_deref().unwrap_or("-")),
             field("pid", &a.pid.map_or("-".into(), |p| p.to_string())),
             field("session", a.session_id.as_deref().unwrap_or("-")),
@@ -717,9 +739,15 @@ impl App {
                 self.leases.len()
             )),
         ];
-        let spent: f64 = self.spend.values().sum();
-        if spent > 0.0 {
-            spans.push(Span::raw(format!(" · ${spent:.2} spent")));
+        let tokens: u64 = self.spend.values().map(|u| u.tokens.total()).sum();
+        if tokens > 0 {
+            spans.push(Span::raw(format!(
+                " · {} tok",
+                crate::activity::short_count(tokens)
+            )));
+        }
+        if let Some(w) = &self.window {
+            spans.push(Span::raw(format!(" · plan {w}")));
         }
         if waiting > 0 {
             spans.push(Span::styled(
@@ -804,11 +832,9 @@ impl App {
                     Span::styled(a.state(), agent_style(a)),
                     Span::raw(task),
                     Span::raw(ago(self.now, a.last_seen_at)).dim(),
-                    Span::raw(
-                        self.spend
-                            .get(&a.name)
-                            .map_or(String::new(), |usd| format!("${usd:.2}")),
-                    ),
+                    Span::raw(self.spend.get(&a.name).map_or(String::new(), |u| {
+                        crate::activity::short_count(u.tokens.total())
+                    })),
                     Span::raw(self.activity.get(&a.name).cloned().unwrap_or_default()),
                 ])
             })
@@ -823,7 +849,7 @@ impl App {
                 ("status", Constraint::Length(7)),
                 ("task", Constraint::Length(5)),
                 ("seen", Constraint::Length(8)),
-                ("cost", Constraint::Length(7)),
+                ("tokens", Constraint::Length(6)),
                 ("doing", Constraint::Fill(1)),
             ],
             rows,
