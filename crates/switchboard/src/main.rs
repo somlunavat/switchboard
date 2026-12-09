@@ -13,6 +13,7 @@ mod lean;
 mod mcp;
 mod notify;
 mod paths;
+mod plugin;
 mod reap;
 mod spawn;
 mod tui;
@@ -56,10 +57,19 @@ enum Cmd {
         stop: bool,
     },
     /// Serve the agent tools over stdio MCP.
-    Mcp,
+    Mcp {
+        /// Started by the Claude Code plugin: serve only sessions that join.
+        #[arg(long, hide = true)]
+        plugin: bool,
+    },
     /// Handle a Claude Code hook event (called by Claude Code).
     #[command(hide = true)]
-    Hook { event: hooks::Event },
+    Hook {
+        event: hooks::Event,
+        /// Called from the Claude Code plugin rather than from hooks spawn wrote.
+        #[arg(long)]
+        plugin: bool,
+    },
     /// Set up this repository: detect settings, write .switchboard.toml and
     /// check that agents can run.
     Init {
@@ -214,11 +224,26 @@ enum LockCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Hooks fail open: a broken coordinator must not wedge an agent.
-    if let Cmd::Hook { event } = cli.cmd {
-        if let Err(e) = hooks::run(event) {
+    if let Cmd::Hook { event, plugin } = cli.cmd {
+        if let Err(e) = hooks::run(event, plugin) {
             eprintln!("switchboard hook: {e:#}");
         }
         return ExitCode::SUCCESS;
+    }
+    // The plugin's server starts in every Claude Code session, git
+    // repository or not; outside one it serves no tools rather than failing.
+    if let Cmd::Mcp { plugin: true } = cli.cmd {
+        let (identity, home) = match paths::home() {
+            Ok(home) => (plugin::identity(), home),
+            Err(_) => (None, PathBuf::new()),
+        };
+        return match mcp::Server::plugin(identity, home).serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("switchboard: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -234,12 +259,12 @@ fn run(cli: Cli) -> Result<()> {
     let me = cli.agent.clone().unwrap_or_else(|| HUMAN.to_owned());
     let connect = || Client::connect(&home, &me);
     match cli.cmd {
-        Cmd::Hook { .. } => unreachable!("handled in main"),
         Cmd::Daemon { stop: false } => daemon::run(&home),
         Cmd::Daemon { stop: true } => stop_daemon(&home),
         Cmd::Init { force } => doctor::init(&home, force),
         Cmd::Doctor => doctor::doctor(&home),
-        Cmd::Mcp => mcp::Server::new(cli.agent, home).serve(),
+        Cmd::Hook { .. } | Cmd::Mcp { plugin: true } => unreachable!("handled in main"),
+        Cmd::Mcp { plugin: false } => mcp::Server::new(cli.agent, home).serve(),
         Cmd::InstallHooks { dir } => {
             let dir = match dir {
                 Some(d) => d,

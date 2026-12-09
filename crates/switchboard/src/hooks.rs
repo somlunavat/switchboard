@@ -1,8 +1,9 @@
 //! Claude Code hook handlers: `switchboard hook <event>` reads the hook's JSON on
 //! stdin and prints the hook response on stdout.
 //!
-//! Hooks act only for sessions started as an agent (`SWITCHBOARD_AGENT` set).
-//! A human's own sessions pass straight through: leases never block a human.
+//! Hooks act only for sessions started as an agent (`SWITCHBOARD_AGENT` set),
+//! or, run from the Claude Code plugin (`--plugin`), for sessions that
+//! `plugin::identity` lets join. Any other session passes straight through.
 
 use std::env;
 use std::io::{self, Read};
@@ -28,8 +29,13 @@ pub enum Event {
     Stop,
 }
 
-pub fn run(event: Event) -> Result<()> {
-    let Some(agent) = env::var("SWITCHBOARD_AGENT").ok().filter(|a| !a.is_empty()) else {
+pub fn run(event: Event, plugin: bool) -> Result<()> {
+    let agent = if plugin {
+        crate::plugin::identity()
+    } else {
+        env::var("SWITCHBOARD_AGENT").ok().filter(|a| !a.is_empty())
+    };
+    let Some(agent) = agent else {
         return Ok(());
     };
     let mut raw = String::new();
@@ -38,7 +44,7 @@ pub fn run(event: Event) -> Result<()> {
     let home = paths::home()?;
     let mut client = Client::connect(&home, &agent)?;
     let output = match event {
-        Event::SessionStart => session_start(&mut client, &agent, &input)?,
+        Event::SessionStart => session_start(&mut client, &agent, &input, plugin)?,
         Event::PostToolUse => post_tool_use(&mut client)?,
         Event::PreToolUse => pre_tool_use(&mut client, &input)?,
         Event::Stop => stop(&mut client, &input, || Client::connect(&home, &agent))?,
@@ -53,15 +59,30 @@ fn context(event: &str, text: String) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
 }
 
-fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Option<Value>> {
+/// `lead` is a session the human runs through the plugin: it directs agents
+/// rather than working the queue, so it is not told to claim tasks.
+fn session_start(
+    client: &mut Client,
+    agent: &str,
+    input: &Value,
+    lead: bool,
+) -> Result<Option<Value>> {
     let ctx: SessionContext = client.get(
         "session_context",
         json!({ "session_id": input["session_id"].as_str() }),
     )?;
-    let mut lines = vec![format!(
-        "You are agent `{agent}`, coordinated by switchboard: use its MCP tools to \
-         talk to other agents and the human. Open pull requests; never merge them."
-    )];
+    let mut lines = vec![if lead {
+        format!(
+            "You are `{agent}`, the human's session; coding agents work here in parallel. \
+             Use the switchboard MCP tools to answer their mail, file tasks for them and \
+             lease files they may also edit."
+        )
+    } else {
+        format!(
+            "You are agent `{agent}`, coordinated by switchboard: use its MCP tools to \
+             talk to other agents and the human. Open pull requests; never merge them."
+        )
+    }];
     if let Some(a) = &ctx.agent
         && let (Some(branch), Some(wt)) = (&a.branch, &a.worktree_path)
     {
@@ -73,7 +94,7 @@ fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Opti
             lines.push(t.body.clone());
         }
     }
-    if ctx.tasks.is_empty() {
+    if ctx.tasks.is_empty() && !lead {
         lines.push("You hold no task; call `tasks_ready` and `claim` one.".into());
     }
     if !ctx.leases.is_empty() {

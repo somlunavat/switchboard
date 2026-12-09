@@ -139,9 +139,19 @@ It reattaches if the daemon restarts, but never starts one on its own.
 | `release` | Release one lease or all of yours |
 | `done` | Finish your task, release leases, notify the filer |
 
-`spawn` wires these in automatically. For your own sessions:
-`claude mcp add switchboard -- switchboard mcp` and
-`switchboard install-hooks`. Other harnesses can use the MCP server alone with
+`spawn` wires these in automatically. To bring your own Claude Code sessions
+in, install the plugin:
+
+```sh
+claude plugin marketplace add somlunavat/switchboard
+claude plugin install switchboard@switchboard
+```
+
+In a repository with a `.switchboard.toml`, every session then joins as `lead`
+(or as `SWITCHBOARD_AGENT` when that is set). Each session gets the tools and
+hooks, with no setup per session. Everywhere else the plugin offers no tools
+and its hooks do nothing. It also stays out of spawned agents and out of
+projects set up with `switchboard install-hooks`, so nothing runs twice. Other harnesses can use the MCP server alone with
 `SWITCHBOARD_AGENT=<name>` set. Without hooks, they poll `inbox` themselves and
 leases are advisory.
 

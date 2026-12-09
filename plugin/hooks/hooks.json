@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "switchboard hook session-start --plugin" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "switchboard hook post-tool-use --plugin" }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "switchboard hook pre-tool-use --plugin" }]
+      }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "switchboard hook stop --plugin", "timeout": 600 }] }
+    ]
+  }
+}

@@ -18,6 +18,9 @@ pub struct Server {
     agent: Option<String>,
     home: PathBuf,
     client: Option<Client>,
+    /// False for a plugin server in a session that does not join: it then
+    /// offers no tools, so it costs the session nothing.
+    joined: bool,
 }
 
 impl Server {
@@ -26,6 +29,16 @@ impl Server {
             agent,
             home,
             client: None,
+            joined: true,
+        }
+    }
+
+    /// The server the Claude Code plugin starts in every session.
+    pub fn plugin(identity: Option<String>, home: PathBuf) -> Self {
+        let joined = identity.is_some();
+        Self {
+            joined,
+            ..Self::new(identity, home)
         }
     }
 
@@ -72,7 +85,8 @@ impl Server {
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
+            "tools/list" if self.joined => json!({ "tools": tools() }),
+            "tools/list" => json!({ "tools": [] }),
             "tools/call" => self.call_tool(&msg["params"]),
             _ => {
                 return Some(rpc_error(
