@@ -21,8 +21,13 @@ pub enum Entry {
     Text(String),
     /// A tool call, summarized: `Edit src/lib.rs`, `Bash cargo test`.
     Tool(String),
-    /// The end of a run.
-    Result { ok: bool, turns: u64, cost_usd: f64 },
+    /// The end of a run, with what it used since the previous result.
+    Result {
+        ok: bool,
+        turns: u64,
+        cost_usd: f64,
+        tokens: Tokens,
+    },
     /// Where the account stands against its plan's usage limits.
     Limit(Limit),
     /// A line that is not a stream-json event.
@@ -62,15 +67,83 @@ pub fn parse(line: &str, worktree: Option<&str>) -> Vec<Entry> {
             .map(Entry::Limit)
             .into_iter()
             .collect(),
-        Some("result") => vec![Entry::Result {
-            ok: e["subtype"] == "success" && e["is_error"] != true,
-            turns: e["num_turns"].as_u64().unwrap_or(0),
-            cost_usd: e["total_cost_usd"].as_f64().unwrap_or(0.0),
-        }],
+        Some("result") => {
+            let (cost_usd, tokens) = result_usage(&e);
+            vec![Entry::Result {
+                ok: e["subtype"] == "success" && e["is_error"] != true,
+                turns: e["num_turns"].as_u64().unwrap_or(0),
+                cost_usd,
+                tokens,
+            }]
+        }
         Some(_) => Vec::new(),
         // JSON, but not an event: show it.
         None => vec![Entry::Raw(line.trim_end().to_owned())],
     }
+}
+
+/// Tokens a run used, by kind. On a subscription these, not dollars, are
+/// what draw down the plan's usage window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Tokens {
+    /// Every token processed, cache reads included.
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+
+    fn add(&mut self, o: Tokens) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write;
+    }
+}
+
+/// `1.2M`, `34k`, `512`.
+pub fn short_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// A result's cost and tokens since the previous result. Newer Claude Code
+/// reports exactly that per model (`model_usage_since_last_result`); older
+/// versions give the run's `total_cost_usd` and `usage`.
+fn result_usage(e: &Value) -> (f64, Tokens) {
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    if let Some(models) = e["model_usage_since_last_result"].as_object() {
+        let mut cost = 0.0;
+        let mut t = Tokens::default();
+        for m in models.values() {
+            cost += m["costUSD"].as_f64().unwrap_or(0.0);
+            t.add(Tokens {
+                input: n(m, "inputTokens"),
+                output: n(m, "outputTokens"),
+                cache_read: n(m, "cacheReadInputTokens"),
+                cache_write: n(m, "cacheCreationInputTokens"),
+            });
+        }
+        return (cost, t);
+    }
+    let u = &e["usage"];
+    (
+        e["total_cost_usd"].as_f64().unwrap_or(0.0),
+        Tokens {
+            input: n(u, "input_tokens"),
+            output: n(u, "output_tokens"),
+            cache_read: n(u, "cache_read_input_tokens"),
+            cache_write: n(u, "cache_creation_input_tokens"),
+        },
+    )
 }
 
 /// A `rate_limit_event`: the account's standing against its plan's usage
@@ -103,6 +176,38 @@ impl Limit {
         let until = self.resets_at?;
         (self.rejected && until > now).then_some(until)
     }
+}
+
+/// The plan's usage windows as of the newest report among `usages` (each
+/// with its log's modification time): `5h 25% (resets 14:00 UTC) · week 26%`.
+pub fn window(usages: &[(std::time::SystemTime, Usage)]) -> Option<String> {
+    let l = usages
+        .iter()
+        .filter(|(_, u)| u.limit.is_some())
+        .max_by_key(|(at, _)| *at)?
+        .1
+        .limit?;
+    let pct = |u: Option<f64>| u.map(|u| format!("{:.0}%", u * 100.0));
+    let mut parts = Vec::new();
+    if let Some(p) = pct(l.five_hour) {
+        parts.push(format!("5h {p}"));
+    }
+    if let Some(p) = pct(l.seven_day) {
+        parts.push(format!("week {p}"));
+    }
+    if l.rejected {
+        parts.push("limit reached".into());
+    }
+    if let Some(t) = l.resets_at {
+        parts.push(format!("resets {}", switchboard_core::utc_hhmm(t)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `1.2M tok ~$0.42`: tokens first, since on a subscription they are what
+/// counts; dollars at API prices.
+pub fn usage_cell(u: &Usage) -> String {
+    format!("{} tok ~${:.2}", short_count(u.tokens.total()), u.usd)
 }
 
 /// `name` and the input that says what the call is about.
@@ -154,12 +259,13 @@ pub fn first_line(s: &str, max: usize) -> String {
     }
 }
 
-/// What an agent's runs have used. Each run ends in a `result` event with
-/// that run's cost (resumed runs report their own, not a running total).
+/// What an agent's runs have used. `usd` is what the tokens would cost at
+/// API list prices: an estimate, and not a charge on a subscription.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
     pub usd: f64,
     pub runs: u32,
+    pub tokens: Tokens,
     /// The latest usage-limit report in the log.
     pub limit: Option<Limit>,
 }
@@ -172,8 +278,11 @@ impl Usage {
         }
         for e in parse(line, None) {
             match e {
-                Entry::Result { cost_usd, .. } => {
+                Entry::Result {
+                    cost_usd, tokens, ..
+                } => {
                     self.usd += cost_usd;
+                    self.tokens.add(tokens);
                     self.runs += 1;
                 }
                 Entry::Limit(l) => self.limit = Some(l),
@@ -282,10 +391,12 @@ pub fn print(
                     ok,
                     turns,
                     cost_usd,
+                    tokens,
                 } => writeln!(
                     out,
-                    "── run {} after {turns} turns, ${cost_usd:.2} ──\n",
-                    if ok { "finished" } else { "failed" }
+                    "── run {} after {turns} turns, {} tokens (~${cost_usd:.2} at API prices) ──\n",
+                    if ok { "finished" } else { "failed" },
+                    short_count(tokens.total())
                 )?,
                 Entry::Limit(l) if l.rejected => writeln!(
                     out,
@@ -332,7 +443,8 @@ setup: npm ci
                 Entry::Result {
                     ok: true,
                     turns: 7,
-                    cost_usd: 0.4213
+                    cost_usd: 0.4213,
+                    tokens: Tokens::default(),
                 },
             ]
         );
@@ -351,13 +463,14 @@ setup: npm ci
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("  → Read src/parser.rs\n"), "{out}");
         assert!(
-            out.contains("── run finished after 7 turns, $0.42 ──"),
+            out.contains("── run finished after 7 turns, 0 tokens (~$0.42 at API prices) ──"),
             "{out}"
         );
         assert!(latest(Path::new("/nonexistent"), None).is_none());
         let one = Usage {
             usd: 0.4213,
             runs: 1,
+            tokens: Tokens::default(),
             limit: None,
         };
         assert_eq!(usage(&log), one);
@@ -420,6 +533,38 @@ setup: npm ci
         print(&log, None, false, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out, "── usage limit reached, resets at 00:33 UTC ──\n\n");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn usage_since_the_last_result() {
+        // Newer Claude Code: per-model usage since the previous result, so
+        // results within one process add up without counting twice.
+        let newer = r#"{"type":"result","subtype":"success","num_turns":2,"total_cost_usd":9.0,"usage":{"input_tokens":999},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":200,"cacheReadInputTokens":30000,"cacheCreationInputTokens":1500,"costUSD":0.05},"claude-haiku-5-5":{"inputTokens":5,"outputTokens":20,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.001}}}"#;
+        let older = r#"{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.02,"usage":{"input_tokens":3,"output_tokens":40,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}"#;
+        let log = std::env::temp_dir().join(format!("sb-tokens-{}.log", std::process::id()));
+        std::fs::write(&log, format!("{newer}\n{older}\n")).unwrap();
+        let u = usage(&log);
+        assert_eq!(u.runs, 2);
+        assert!((u.usd - 0.071).abs() < 1e-9, "{}", u.usd);
+        assert_eq!(
+            u.tokens,
+            Tokens {
+                input: 18,
+                output: 260,
+                cache_read: 31_000,
+                cache_write: 1500
+            }
+        );
+        assert_eq!(u.tokens.total(), 32_778);
+        assert_eq!(
+            (
+                short_count(512),
+                short_count(32_778),
+                short_count(1_250_000)
+            ),
+            ("512".into(), "32k".into(), "1.2M".into())
+        );
         let _ = std::fs::remove_file(&log);
     }
 }

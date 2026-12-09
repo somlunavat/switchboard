@@ -521,22 +521,40 @@ impl Shared {
     /// The notice for the human if `agent` has spent its budget
     /// (`[budget] per_agent_usd`), None while it may go on working.
     fn over_budget(&self, agent: &str) -> Option<SendArgs> {
-        let cap = Config::load(self.repo.as_ref()?)
-            .ok()?
-            .budget
-            .per_agent_usd?;
-        let spent = crate::activity::usage(&harness::log_path(&self.home, agent));
-        (spent.usd >= cap).then(|| SendArgs {
+        let budget = Config::load(self.repo.as_ref()?).ok()?.budget;
+        if budget.per_agent_usd.is_none() && budget.per_agent_tokens.is_none() {
+            return None;
+        }
+        let used = self
+            .meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&harness::log_path(&self.home, agent));
+        let (cap, key, setting) = match (budget.per_agent_tokens, budget.per_agent_usd) {
+            (Some(t), _) if used.tokens.total() >= t => (
+                format!("{} token", crate::activity::short_count(t)),
+                format!("tokens:{t}"),
+                "per_agent_tokens",
+            ),
+            (_, Some(usd)) if used.usd >= usd => {
+                (format!("${usd:.2}"), format!("{usd}"), "per_agent_usd")
+            }
+            _ => return None,
+        };
+        Some(SendArgs {
             to: HUMAN.to_owned(),
-            subject: format!("{agent} reached its ${cap:.2} budget"),
+            subject: format!("{agent} reached its {cap} budget"),
             body: format!(
-                "{agent} has spent ${:.2} over {} runs, so it is not resumed. To let it go \
-                 on, raise [budget] per_agent_usd in .switchboard.toml and send it a \
-                 message, or `switchboard attach {agent}` to take over yourself.",
-                spent.usd, spent.runs
+                "{agent} has used {} tokens (~${:.2} at API prices) over {} runs, so it is \
+                 not resumed. To let it go on, raise [budget] {setting} in \
+                 .switchboard.toml and send it a message, or `switchboard attach {agent}` to \
+                 take over yourself.",
+                crate::activity::short_count(used.tokens.total()),
+                used.usd,
+                used.runs
             ),
             kind: Kind::Blocked,
-            idempotency_key: Some(format!("budget:{agent}:{cap}")),
+            idempotency_key: Some(format!("budget:{agent}:{key}")),
             ..Default::default()
         })
     }

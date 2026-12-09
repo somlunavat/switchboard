@@ -61,9 +61,14 @@ pub struct Locks {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Budget {
-    /// Spend after which an agent is no longer resumed, in USD.
+    /// Spend after which an agent is no longer resumed, in USD at API
+    /// prices (on a subscription, an estimate rather than a charge).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_agent_usd: Option<f64>,
+    /// Tokens processed, cache reads included, after which an agent is no
+    /// longer resumed. The natural cap on a subscription.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_agent_tokens: Option<u64>,
 }
 
 impl Default for Locks {
@@ -135,6 +140,9 @@ impl Config {
         if let Some(b) = c.budget.per_agent_usd {
             anyhow::ensure!(b > 0.0, "budget.per_agent_usd must be positive");
         }
+        if let Some(t) = c.budget.per_agent_tokens {
+            anyhow::ensure!(t > 0, "budget.per_agent_tokens must be positive");
+        }
         Ok(c)
     }
 
@@ -164,7 +172,14 @@ impl Config {
         for g in &self.locks.shared {
             s.push_str(&format!("  {},\n", quote(g)));
         }
-        s.push_str("]\n\n[budget]\n# Stop resuming an agent once it has spent this much (USD).\n");
+        s.push_str(
+            "]\n\n[budget]\n# Stop resuming an agent once it has processed this many tokens\n\
+             # (cache reads included), or spent this much at API prices.\n",
+        );
+        match self.budget.per_agent_tokens {
+            Some(t) => s.push_str(&format!("per_agent_tokens = {t}\n")),
+            None => s.push_str("# per_agent_tokens = 5000000\n"),
+        }
         match self.budget.per_agent_usd {
             Some(b) => s.push_str(&format!("per_agent_usd = {b}\n")),
             None => s.push_str("# per_agent_usd = 5.0\n"),
@@ -227,6 +242,7 @@ mod tests {
             test: Some("npm test".into()),
             budget: Budget {
                 per_agent_usd: Some(2.5),
+                per_agent_tokens: Some(2_000_000),
             },
             ..Config::default()
         };
