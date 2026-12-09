@@ -923,6 +923,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ratatui",
+ "rusqlite",
  "serde",
  "serde_json",
  "switchboard-core",
