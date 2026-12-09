@@ -228,7 +228,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "resource": { "type": "string", "description": "path:<glob> relative to the repo root (e.g. path:src/db/**) or port:<n>" },
                 "exclusive": { "type": "boolean", "description": "Default true" },
-                "ttl_secs": { "type": "integer", "description": "Default 1800; renew before expiry" },
+                "ttl_secs": { "type": "integer", "description": "Default 1800. Renewed automatically while you keep working" },
             }),
             &["resource"],
         ),

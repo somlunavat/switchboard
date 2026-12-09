@@ -88,7 +88,7 @@ fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Opti
 }
 
 fn post_tool_use(client: &mut Client) -> Result<Option<Value>> {
-    let mail: Vec<Message> = client.get("new_mail", json!({ "mark_read": false }))?;
+    let mail: Vec<Message> = client.get("heartbeat", Value::Null)?;
     if mail.is_empty() {
         return Ok(None);
     }

@@ -109,7 +109,9 @@ leases are advisory.
 ## Claude Code hooks
 
 - **SessionStart** injects the agent's identity, branch, task, leases and unread mail.
-- **PostToolUse** adds a one-line notice when new mail arrives.
+- **PostToolUse** adds a one-line notice when new mail arrives. It also renews
+  the agent's leases once less than half their length remains. An agent that
+  goes idle, finishes or fails stops renewing, so its leases expire.
 - **PreToolUse** denies edits under a path another agent holds exclusively and names the holder.
 - **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
 

@@ -113,6 +113,12 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
 
         // hooks
         "session_context" => to(store.session_context(agent, args(a)?)?),
+        // PostToolUse: the agent is working, so keep its leases alive and
+        // report mail it has not seen.
+        "heartbeat" => {
+            store.renew_leases(agent)?;
+            to(store.new_mail(agent, false)?)
+        }
         "new_mail" => to(store.new_mail(agent, args::<MarkReadArgs>(a)?.mark_read)?),
         "check_edit" => to(store.check_edit(agent, &args::<PathArgs>(a)?.path)?),
         "set_status" if agent != HUMAN => to(store.set_agent_status(agent, args(a)?)?),
