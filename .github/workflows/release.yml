@@ -33,9 +33,9 @@ jobs:
       - name: Package
         run: |
           bin=target/$TARGET/release/switchboard
-          # Rust's musl target builds static-pie: "static-pie linked".
+          # "statically linked", or "static-pie linked" for static PIE builds.
           file "$bin"
-          file "$bin" | grep -Eq "static(-pie)? linked"
+          file "$bin" | grep -Eq "static(ally|-pie) linked"
           ! readelf -l "$bin" | grep -q "Requesting program interpreter"
           tar -czf "$ASSET" -C "$(dirname "$bin")" switchboard
           sha256sum "$ASSET" > "$ASSET.sha256"
