@@ -224,7 +224,7 @@ Agents' tools call them leases; the human CLI calls them locks.
   on `[locks] shared` in `.switchboard.toml` (lockfiles, manifests, READMEs
   by default) are never locked. Auto-locks are ordinary leases: renewed while
   the agent works, released by `done`, lapsing when it goes idle.
-- **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
+- **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail that needs it does: anything from you, a question, a request to ack, or a `blocked`, `failed`, `needs_decision` or `done` message. Plain `info` from another agent waits until the agent next works. A resume waits `SWITCHBOARD_WAKE_DELAY_SECS` (10s) so mail arriving together is handled in one run, since each resume re-reads the session.
 
 Hooks never block the human.
 

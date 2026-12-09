@@ -34,6 +34,7 @@ impl Env {
         let mut c = Command::new(BIN);
         c.env("SWITCHBOARD_HOME", &self.home)
             .env("SWITCHBOARD_PLAN", "api")
+            .env("SWITCHBOARD_WAKE_DELAY_SECS", "0")
             .env_remove("SWITCHBOARD_AGENT")
             .env_remove("SWITCHBOARD_HEADLESS")
             .env_remove("SWITCHBOARD_NTFY_TOPIC")
@@ -1490,6 +1491,106 @@ echo '{{}}' | {BIN} hook stop >/dev/null
     let resumed = std::fs::read_to_string(&runs).unwrap();
     assert!(resumed.contains("usage limit has reset"), "{resumed}");
     wait_for("the queue", &|| run(&["status"]).contains("agent-2"));
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn idle_agents_wake_for_mail_that_needs_them_in_one_run() {
+    let env = Env::new("wake-batch");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // A stand-in agent that records each run's arguments and stops at once.
+    let fake = base.join("claude");
+    let runs = base.join("runs");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"==run== $*\" >> {runs}\necho '{{\"session_id\":\"s1\"}}' | {BIN} hook session-start >/dev/null\n\
+             echo '{{}}' | {BIN} hook stop >/dev/null\n",
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_STOP_WAIT", "0")
+            .env("SWITCHBOARD_WAKE_DELAY_SECS", "2")
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let runs_now = || std::fs::read_to_string(&runs).unwrap_or_default();
+    run(&["spawn", "some work"]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !run(&["status"]).contains("agent-1      idle") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent-1 never went idle"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // An FYI from another agent waits for agent-1's next run.
+    env.mcp(
+        "agent-2",
+        &[(
+            "send",
+            json!({"to": "agent-1", "subject": "fyi: renamed util", "body": "x"}),
+        )],
+    );
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        runs_now().matches("==run==").count(),
+        1,
+        "info does not wake: {}",
+        runs_now()
+    );
+
+    // A question and the human's note, close together: one resume for both.
+    env.mcp(
+        "agent-2",
+        &[(
+            "send",
+            json!({"to": "agent-1", "subject": "which port?", "body": "x", "kind": "question"}),
+        )],
+    );
+    run(&["mail", "send", "agent-1", "also update the docs"]);
+    thread::sleep(Duration::from_millis(3500));
+    let all = runs_now();
+    assert_eq!(all.matches("==run==").count(), 2, "{all}");
+    let resume = all.rsplit("==run==").next().unwrap();
+    // The earlier FYI is not named, but is in the inbox it is told to read.
+    for part in ["which port?", "also update the docs", "Call `inbox`"] {
+        assert!(resume.contains(part), "{part} missing from {resume}");
+    }
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }

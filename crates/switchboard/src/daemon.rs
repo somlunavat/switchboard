@@ -39,6 +39,10 @@ const DEFAULT_SCHEDULE_SECS: u64 = 5;
 /// at most this long.
 const LAUNCH_GRACE: Duration = Duration::from_secs(120);
 
+/// A woken agent resumes this long after the mail that woke it, so mail
+/// arriving together is handled in one run.
+const DEFAULT_WAKE_DELAY_SECS: u64 = 10;
+
 /// Paused agents resume this far apart once the usage limit resets, so they
 /// do not all start at the same moment.
 const RESUME_STAGGER: Duration = Duration::from_secs(5);
@@ -62,6 +66,8 @@ struct Shared {
     launching: Mutex<HashMap<i64, Instant>>,
     /// Agents' log usage, read incrementally.
     meter: Mutex<crate::activity::Meter>,
+    /// Agents woken and about to resume, with the mail they resume for.
+    waking: Mutex<HashMap<String, Vec<Message>>>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -102,6 +108,7 @@ pub fn run(home: &Path) -> Result<()> {
         notifier: notify::start(),
         launching: Mutex::new(HashMap::new()),
         meter: Mutex::new(crate::activity::Meter::default()),
+        waking: Mutex::new(HashMap::new()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -247,9 +254,24 @@ impl Shared {
                 let _ = tx.send(msg);
             }
         }
-        for (agent, prompt) in resume {
+        let delay = Duration::from_secs(
+            std::env::var("SWITCHBOARD_WAKE_DELAY_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_WAKE_DELAY_SECS),
+        );
+        for agent in resume {
             let shared = self.clone();
-            thread::spawn(move || shared.resume(&agent, &prompt));
+            thread::spawn(move || {
+                thread::sleep(delay);
+                let mail = shared
+                    .waking
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&agent.name)
+                    .unwrap_or_default();
+                shared.resume(&agent, &wake_prompt(&mail));
+            });
         }
     }
 
@@ -590,10 +612,20 @@ impl Shared {
     }
 
     /// Agents whose session ended while waiting (status `idle`) are resumed
-    /// when direct mail arrives. Marks them active so each resumes once.
-    fn wake_idle(&self, store: &mut Store, fresh: &[Message]) -> Vec<(Agent, String)> {
+    /// when mail that needs them arrives (see `wakes`). Marks them active so
+    /// each resumes once; mail arriving before the resume joins it. Returns
+    /// the agents to resume.
+    fn wake_idle(&self, store: &mut Store, fresh: &[Message]) -> Vec<Agent> {
+        let mut waking = self.waking.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         for msg in fresh {
+            if let Some(batch) = waking.get_mut(&msg.to_agent) {
+                batch.push(msg.clone());
+                continue;
+            }
+            if !wakes(msg) {
+                continue;
+            }
             let Ok(agent) = store.agent(&msg.to_agent) else {
                 continue;
             };
@@ -612,15 +644,30 @@ impl Shared {
                 continue;
             }
             if store.wake(&agent.name).is_ok() {
-                let prompt = format!(
-                    "switchboard: new mail #{} from `{}`: \"{}\". Call `inbox` and handle it.",
-                    msg.id, msg.from_agent, msg.subject
-                );
-                out.push((agent, prompt));
+                waking.insert(agent.name.clone(), vec![msg.clone()]);
+                out.push(agent);
             }
         }
         out
     }
+}
+
+/// Whether `msg` is worth resuming an idle agent for. Plain `info` from
+/// another agent is not: it is read when the agent next works.
+fn wakes(msg: &Message) -> bool {
+    msg.from_agent == HUMAN || msg.ack_required || msg.kind != Kind::Info
+}
+
+/// What a woken agent is told: the mail it was woken for.
+fn wake_prompt(mail: &[Message]) -> String {
+    let list: Vec<String> = mail
+        .iter()
+        .map(|m| format!("#{} from `{}`: \"{}\"", m.id, m.from_agent, m.subject))
+        .collect();
+    format!(
+        "switchboard: new mail {}. Call `inbox` and handle it.",
+        list.join("; ")
+    )
 }
 
 fn unix_now() -> i64 {
