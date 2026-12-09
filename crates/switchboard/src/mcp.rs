@@ -89,7 +89,11 @@ impl Server {
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
         match self.forward(name, args) {
-            Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }] }),
+            Ok(v) => {
+                let me = self.agent.as_deref().unwrap_or_default();
+                let text = crate::lean::lean(v, me, unix_now()).to_string();
+                json!({ "content": [{ "type": "text", "text": text }] })
+            }
             Err(e) => {
                 json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
             }
@@ -119,6 +123,12 @@ impl Server {
         }
         result
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
