@@ -482,3 +482,86 @@ fn failed_agent_frees_its_work() {
     assert_eq!(mail[0].kind.as_str(), "failed");
     assert!(mail[0].body.contains("Reopened: #1 long job") && mail[0].body.contains("/x.log"));
 }
+
+#[test]
+fn reaped_agents_leave_status() {
+    let mut db = Db::new("reap");
+    let t = db.ok("human", "file_task", json!({"title": "small fix"}));
+    db.ok("a1", "claim", json!({"id": t["id"]}));
+    db.ok("a2", "inbox", json!({}));
+
+    let err = db.err("human", "agent_reap", json!({"name": "a1"}));
+    assert!(err.contains("a1 is still active"), "{err}");
+    // Idle but holding its task: waiting for an answer, not finished.
+    db.ok("a1", "set_status", json!({"status": "idle"}));
+    let err = db.err("human", "agent_reap", json!({"name": "a1"}));
+    assert!(err.contains("still holds #1"), "{err}");
+    assert!(
+        db.err("human", "agent_reap", json!({"name": "ghost"}))
+            .contains("no agent")
+    );
+
+    db.ok(
+        "a1",
+        "done",
+        json!({"task_id": t["id"], "summary": "fixed"}),
+    );
+    db.ok("human", "agent_reap", json!({"name": "a1"}));
+    let names: Vec<_> = db.ok("human", "status", json!({}))["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(names.contains(&"a2".to_owned()) && !names.contains(&"a1".to_owned()));
+    // Still resolvable, and only reaped once.
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a1"}))["name"],
+        "a1"
+    );
+    assert!(
+        db.err("human", "agent_reap", json!({"name": "a1"}))
+            .contains("already reaped")
+    );
+}
+
+#[test]
+fn active_agents_keep_their_leases() {
+    let mut db = Db::new("renew");
+    db.ok(
+        "a1",
+        "lease",
+        json!({"resource": "path:src/**", "ttl_secs": 600}),
+    );
+    db.ok(
+        "a2",
+        "lease",
+        json!({"resource": "path:docs/**", "ttl_secs": 600}),
+    );
+    db.ok("a2", "set_status", json!({"status": "idle"}));
+    let expiry = |db: &mut Db, who: &str| {
+        db.ok("human", "lease_list", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["holder"] == who)
+            .map(|l| l["expires_at"].as_i64().unwrap())
+    };
+    let first = expiry(&mut db, "a1").unwrap();
+
+    // More than half left: nothing to write.
+    db.advance(200);
+    db.ok("a1", "heartbeat", json!({}));
+    assert_eq!(expiry(&mut db, "a1"), Some(first));
+
+    // Under half left: renewed by the lease's own length.
+    db.advance(200);
+    db.ok("a1", "heartbeat", json!({}));
+    db.ok("a2", "heartbeat", json!({}));
+    assert_eq!(expiry(&mut db, "a1"), Some(first + 400));
+
+    // Past the original expiry the active agent still holds; the idle one lapsed.
+    db.advance(300);
+    db.err("a3", "lease", json!({"resource": "path:src/main.rs"}));
+    db.ok("a3", "lease", json!({"resource": "path:docs/readme.md"}));
+}

@@ -143,6 +143,11 @@ fn load(home: &Path, agent: &str) -> Saved {
         .unwrap_or_default()
 }
 
+/// Drop an agent's saved arguments once it is reaped.
+pub fn forget(home: &Path, agent: &str) {
+    let _ = fs::remove_file(args_file(home, agent));
+}
+
 pub fn log_path(home: &Path, agent: &str) -> PathBuf {
     home.join("logs").join(format!("{agent}.log"))
 }

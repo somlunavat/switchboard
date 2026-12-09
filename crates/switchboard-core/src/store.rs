@@ -104,7 +104,9 @@ impl Store {
     }
 
     pub fn agents(&self) -> Result<Vec<Agent>> {
-        let mut stmt = self.conn.prepare(&format!("{AGENT_SELECT} ORDER BY id"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "{AGENT_SELECT} WHERE reaped_at IS NULL ORDER BY id"
+        ))?;
         let rows = stmt.query_map([], agent_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -207,6 +209,43 @@ impl Store {
         tx.commit()?;
         self.new_messages.push(msg);
         Ok(true)
+    }
+
+    /// Retire a finished agent once its worktree is cleaned up: one that is
+    /// not active and holds no claimed task. Agents that finish usually sit
+    /// idle, waiting for mail, rather than `done`. The row stays, so the name
+    /// is never reused and history still resolves.
+    pub fn reap_agent(&mut self, name: &str) -> Result<()> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let a = find_agent(&tx, name)?
+            .ok_or_else(|| Error::NotFound(format!("no agent named `{name}`")))?;
+        let reaped: Option<i64> = tx.query_row(
+            "SELECT reaped_at FROM agents WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        if reaped.is_some() {
+            return Err(Error::Conflict(format!("{name} was already reaped")));
+        }
+        if a.status == AgentStatus::Active {
+            return Err(Error::Conflict(format!("{name} is still active")));
+        }
+        let busy = claimed_by(&tx, name)?;
+        if !busy.is_empty() {
+            let ids: Vec<String> = busy.iter().map(|t| format!("#{}", t.id)).collect();
+            return Err(Error::Conflict(format!(
+                "{name} still holds {}; it is waiting, not finished",
+                ids.join(", ")
+            )));
+        }
+        tx.execute(
+            "UPDATE agents SET reaped_at = ?2 WHERE name = ?1",
+            params![name, now],
+        )?;
+        event(&tx, now, HUMAN, "agent.reaped", json!({ "agent": name }))?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Register a new agent for `spawn` and claim its task, atomically.
@@ -598,10 +637,11 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO leases (created_at, resource, holder, exclusive, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(resource, holder) DO UPDATE SET \
-             exclusive = excluded.exclusive, expires_at = excluded.expires_at",
-            params![now, key, holder, a.exclusive, now + ttl],
+            "INSERT INTO leases (created_at, resource, holder, exclusive, expires_at, ttl_secs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(resource, holder) DO UPDATE SET \
+             exclusive = excluded.exclusive, expires_at = excluded.expires_at, \
+             ttl_secs = excluded.ttl_secs",
+            params![now, key, holder, a.exclusive, now + ttl, ttl],
         )?;
         event(
             &tx,
@@ -615,6 +655,26 @@ impl Store {
             .ok_or_else(|| Error::NotFound("lease vanished".into()))?;
         tx.commit()?;
         Ok(lease)
+    }
+
+    /// Extend `holder`'s live leases by their own length once less than half
+    /// of it remains, while the holder is active. Activity implies intent;
+    /// idle, done and failed agents stop renewing and their leases lapse.
+    /// Returns how many were renewed.
+    pub fn renew_leases(&mut self, holder: &str) -> Result<usize> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE leases SET expires_at = ?2 + ttl_secs \
+             WHERE holder = ?1 AND expires_at > ?2 AND (expires_at - ?2) * 2 < ttl_secs \
+             AND EXISTS (SELECT 1 FROM agents WHERE name = ?1 AND status = 'active')",
+            params![holder, now],
+        )?;
+        if n > 0 {
+            event(&tx, now, holder, "lease.renewed", json!({ "count": n }))?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Release one lease, or every lease `holder` has.

@@ -9,6 +9,7 @@ mod hooks;
 mod mcp;
 mod notify;
 mod paths;
+mod reap;
 mod spawn;
 mod tui;
 
@@ -99,6 +100,21 @@ enum Cmd {
     },
     /// Agents, open tasks, leases and recent events.
     Status,
+    /// Clean up finished agents whose work is merged: remove the worktree
+    /// and branch, archive the log, and drop them from status.
+    Reap {
+        /// Only these agents (default: every agent not active or mid-task).
+        agents: Vec<String>,
+        /// Branch the work must be merged into (default: the main worktree's).
+        #[arg(long)]
+        base: Option<String>,
+        /// Reap unmerged or dirty agents too. Unmerged branches are kept.
+        #[arg(long)]
+        force: bool,
+        /// Show what would be reaped without changing anything.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+    },
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
@@ -318,6 +334,20 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Reap {
+            agents,
+            base,
+            force,
+            dry_run,
+        } => reap::run(
+            &home,
+            reap::Options {
+                agents,
+                base,
+                force,
+                dry_run,
+            },
+        ),
         Cmd::Ui => {
             if !std::io::stdout().is_terminal() {
                 anyhow::bail!("switchboard ui needs a terminal; use switchboard status instead");
