@@ -1382,3 +1382,113 @@ fn plan_queues_tasks_and_the_scheduler_respects_limits() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn usage_limit_pauses_agents_and_resumes_them_after_reset() {
+    let env = Env::new("usage-limit");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // A stand-in agent. Its first run is refused by the usage limit, which
+    // resets in a few seconds, and the process exits. Later runs (resumes)
+    // record their arguments and stop normally.
+    let fake = base.join("claude");
+    let runs = base.join("runs");
+    std::fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+echo '{{"session_id":"s1"}}' | {BIN} hook session-start >/dev/null
+if [ ! -f {runs} ]; then
+  echo first > {runs}
+  echo "{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"resetsAt\":$(( $(date +%s) + 6 ))}}}}"
+  echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0}}'
+  exit 1
+fi
+echo "resumed $*" >> {runs}
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed"}}}}'
+echo '{{}}' | {BIN} hook stop >/dev/null
+"#,
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "1")
+            .env("SWITCHBOARD_SCHEDULE_SECS", "1")
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .env("SWITCHBOARD_STOP_WAIT", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let wait_for = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting: {what}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    run(&["spawn", "long job"]);
+    wait_for("the pause", &|| {
+        run(&["status"]).contains("agent-1      paused")
+    });
+    let status = run(&["status"]);
+    assert!(status.contains("usage limit reached; resumes"), "{status}");
+    assert!(
+        status.contains("claimed agent-1"),
+        "it keeps its task: {status}"
+    );
+    let mail = run(&["mail"]);
+    assert!(
+        mail.contains("usage limit reached: agents paused until"),
+        "{mail}"
+    );
+    assert!(!mail.contains("stopped unexpectedly"), "{mail}");
+
+    // Nothing new starts while the limit is in force, and mail waits.
+    run(&["task", "add", "next job", "--queue"]);
+    run(&["mail", "send", "agent-1", "a question"]);
+    thread::sleep(Duration::from_secs(2));
+    assert!(!run(&["status"]).contains("agent-2"));
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+
+    // After the reset: agent-1 resumes, told to continue, and the queue moves.
+    wait_for("the resume", &|| {
+        std::fs::read_to_string(&runs).unwrap().contains("resumed")
+    });
+    let resumed = std::fs::read_to_string(&runs).unwrap();
+    assert!(resumed.contains("usage limit has reset"), "{resumed}");
+    wait_for("the queue", &|| run(&["status"]).contains("agent-2"));
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

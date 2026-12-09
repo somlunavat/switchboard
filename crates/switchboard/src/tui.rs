@@ -228,7 +228,7 @@ impl App {
                     .iter()
                     .map(|a| {
                         let log = crate::harness::log_path(&conn.home, &a.name);
-                        (a.name.clone(), meter.spend(&log))
+                        (a.name.clone(), meter.usage(&log))
                     })
                     .filter(|(_, s)| s.runs > 0)
                     .map(|(n, s)| (n, s.usd))
@@ -590,12 +590,15 @@ impl App {
         let field = |k: &str, v: &str| Line::from(format!("{k:<10}{v}"));
         let mut lines = vec![
             Line::from(vec![
-                Span::styled(a.status.as_str(), agent_style(a.status)),
+                Span::styled(a.state(), agent_style(a)),
                 Span::raw(format!(
                     "  {}, seen {}",
                     a.harness,
                     ago(self.now, a.last_seen_at)
                 )),
+                Span::raw(a.paused_until.map_or(String::new(), |t| {
+                    format!(" (usage limit, resumes {})", switchboard_core::utc_hhmm(t))
+                })),
             ]),
             field("branch", a.branch.as_deref().unwrap_or("-")),
             field("worktree", a.worktree_path.as_deref().unwrap_or("-")),
@@ -798,7 +801,7 @@ impl App {
                     .map_or(String::new(), |t| format!("#{}", t.id));
                 Row::new(vec![
                     Span::raw(a.name.clone()),
-                    Span::styled(a.status.as_str(), agent_style(a.status)),
+                    Span::styled(a.state(), agent_style(a)),
                     Span::raw(task),
                     Span::raw(ago(self.now, a.last_seen_at)).dim(),
                     Span::raw(
@@ -1018,8 +1021,11 @@ fn help_lines() -> Vec<Line<'static>> {
     .collect()
 }
 
-fn agent_style(s: AgentStatus) -> Style {
-    match s {
+fn agent_style(a: &Agent) -> Style {
+    if a.paused_until.is_some() {
+        return Style::new().fg(Color::Magenta);
+    }
+    match a.status {
         AgentStatus::Active => Style::new().fg(Color::Green),
         AgentStatus::Idle => Style::new().fg(Color::Yellow),
         AgentStatus::Failed => Style::new().fg(Color::Red).bold(),

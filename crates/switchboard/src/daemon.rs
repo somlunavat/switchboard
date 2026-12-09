@@ -39,6 +39,10 @@ const DEFAULT_SCHEDULE_SECS: u64 = 5;
 /// at most this long.
 const LAUNCH_GRACE: Duration = Duration::from_secs(120);
 
+/// Paused agents resume this far apart once the usage limit resets, so they
+/// do not all start at the same moment.
+const RESUME_STAGGER: Duration = Duration::from_secs(5);
+
 /// How often agents' branches are checked against each other;
 /// `SWITCHBOARD_CONFLICT_SECS=0` turns it off.
 const DEFAULT_CONFLICT_SECS: u64 = 60;
@@ -56,6 +60,8 @@ struct Shared {
     /// Tasks the scheduler started an agent on, and when, until the agent
     /// shows up as having claimed them.
     launching: Mutex<HashMap<i64, Instant>>,
+    /// Agents' log usage, read incrementally.
+    meter: Mutex<crate::activity::Meter>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -95,6 +101,7 @@ pub fn run(home: &Path) -> Result<()> {
         mail: Condvar::new(),
         notifier: notify::start(),
         launching: Mutex::new(HashMap::new()),
+        meter: Mutex::new(crate::activity::Meter::default()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -280,33 +287,132 @@ impl Shared {
         }
     }
 
+    /// The watchdog: fail agents whose process died, pause those the
+    /// usage limit stopped, and resume paused agents once it resets.
     fn check_processes(self: &Arc<Self>) {
-        let watched: Vec<(String, i64)> = match self.lock().agents() {
-            Ok(agents) => agents
-                .into_iter()
-                .filter(|a| a.status == AgentStatus::Active)
-                .filter_map(|a| Some((a.name, a.pid?)))
-                .collect(),
+        let agents = match self.lock().agents() {
+            Ok(agents) => agents,
             Err(e) => {
                 eprintln!("switchboard: watchdog could not list agents: {e}");
                 return;
             }
         };
-        for (name, pid) in watched {
-            if process_alive(pid) {
-                continue;
-            }
-            let note = format!("Log: {}", harness::log_path(&self.home, &name).display());
-            let mut store = self.lock();
-            match store.fail_agent(&name, pid, &note) {
-                Ok(true) => {
-                    eprintln!("switchboard: {name} (pid {pid}) died; marked failed");
-                    self.after_commit(store);
+        let now = unix_now();
+        for a in &agents {
+            match (a.status, a.pid) {
+                (AgentStatus::Active, Some(pid)) if !process_alive(pid) => {
+                    match self.limited_until(&a.name, now) {
+                        Some(until) => self.pause(&a.name, Some(pid), until),
+                        None => self.fail(&a.name, pid),
+                    }
                 }
-                Ok(false) => {}
-                Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
+                // Stopped by the limit mid-turn, with its session ended
+                // normally (the Stop hook ran): pause it too.
+                (AgentStatus::Idle, _) if a.paused_until.is_none() => {
+                    if let Some(until) = self.limited_until(&a.name, now) {
+                        self.pause(&a.name, None, until);
+                    }
+                }
+                _ => {}
             }
         }
+        self.resume_paused(&agents, now);
+    }
+
+    fn fail(self: &Arc<Self>, name: &str, pid: i64) {
+        let note = format!("Log: {}", harness::log_path(&self.home, name).display());
+        let mut store = self.lock();
+        match store.fail_agent(name, pid, &note) {
+            Ok(true) => {
+                eprintln!("switchboard: {name} (pid {pid}) died; marked failed");
+                self.after_commit(store);
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
+        }
+    }
+
+    /// When the usage limit that stopped `agent` lifts, if its latest
+    /// request was refused for it.
+    fn limited_until(&self, agent: &str, now: i64) -> Option<i64> {
+        let log = harness::log_path(&self.home, agent);
+        let usage = self
+            .meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&log);
+        usage.limit?.blocked_until(now)
+    }
+
+    fn pause(self: &Arc<Self>, name: &str, pid: Option<i64>, until: i64) {
+        let mut store = self.lock();
+        match store.pause_agent(name, pid, until) {
+            Ok(true) => {
+                eprintln!("switchboard: {name} hit the usage limit; paused until {until}");
+                // One notice per reset, however many agents it stops.
+                let notice = SendArgs {
+                    to: HUMAN.to_owned(),
+                    subject: format!(
+                        "usage limit reached: agents paused until {}",
+                        switchboard_core::utc_hhmm(until)
+                    ),
+                    body: "Your plan's usage limit stopped an agent. Agents it stops pause \
+                           instead of failing, keep their tasks, and resume on their own \
+                           after the reset; no new agents start until then. \
+                           `switchboard status` shows which are paused."
+                        .to_owned(),
+                    kind: Kind::Info,
+                    idempotency_key: Some(format!("limit:{until}")),
+                    ..Default::default()
+                };
+                if let Err(e) = store.send(name, notice) {
+                    eprintln!("switchboard: could not report the limit: {e}");
+                }
+                self.after_commit(store);
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: could not pause {name}: {e}"),
+        }
+    }
+
+    /// Resume agents whose pause is over, a few seconds apart.
+    fn resume_paused(self: &Arc<Self>, agents: &[Agent], now: i64) {
+        let due: Vec<&Agent> = agents
+            .iter()
+            .filter(|a| a.status == AgentStatus::Idle)
+            .filter(|a| a.paused_until.is_some_and(|t| t <= now))
+            .collect();
+        for (i, a) in due.into_iter().enumerate() {
+            let mut store = self.lock();
+            if let Some(notice) = self.over_budget(&a.name) {
+                let _ = store.send(&a.name, notice);
+                self.after_commit(store);
+                continue;
+            }
+            if store.wake(&a.name).is_err() {
+                continue;
+            }
+            drop(store);
+            eprintln!("switchboard: the usage limit reset; resuming {}", a.name);
+            let shared = self.clone();
+            let agent = a.clone();
+            thread::spawn(move || {
+                thread::sleep(RESUME_STAGGER * i as u32);
+                shared.resume(
+                    &agent,
+                    "switchboard: your plan's usage limit has reset. Continue the task you \
+                     were working on when it stopped; do not redo work that is already done. \
+                     Check `inbox` for mail that arrived meanwhile.",
+                );
+            });
+        }
+    }
+
+    /// The usage limit is in force: some agent is paused until later.
+    fn limit_in_force(agents: &[Agent], now: i64) -> bool {
+        agents
+            .iter()
+            .any(|a| a.paused_until.is_some_and(|t| t > now))
     }
 
     /// Start agents on queued tasks that are ready, keeping at most
@@ -318,10 +424,17 @@ impl Shared {
         };
         let (working, ready) = {
             let store = self.lock();
-            let working = match store.agents() {
-                Ok(a) => a.iter().filter(|a| a.status == AgentStatus::Active).count(),
-                Err(_) => return,
+            let Ok(agents) = store.agents() else {
+                return;
             };
+            // Out of usage: anything started now would stop at once.
+            if Self::limit_in_force(&agents, unix_now()) {
+                return;
+            }
+            let working = agents
+                .iter()
+                .filter(|a| a.status == AgentStatus::Active)
+                .count();
             (working, store.queued_ready().unwrap_or_default())
         };
         let mut launching = self
@@ -388,7 +501,7 @@ impl Shared {
             .ok()?
             .budget
             .per_agent_usd?;
-        let spent = crate::activity::spend(&harness::log_path(&self.home, agent));
+        let spent = crate::activity::usage(&harness::log_path(&self.home, agent));
         (spent.usd >= cap).then(|| SendArgs {
             to: HUMAN.to_owned(),
             subject: format!("{agent} reached its ${cap:.2} budget"),
@@ -482,7 +595,11 @@ impl Shared {
             let Ok(agent) = store.agent(&msg.to_agent) else {
                 continue;
             };
-            if agent.status != AgentStatus::Idle || agent.session_id.is_none() {
+            // A paused agent reads its mail when the limit resets.
+            if agent.status != AgentStatus::Idle
+                || agent.session_id.is_none()
+                || agent.paused_until.is_some()
+            {
                 continue;
             }
             if let Some(notice) = self.over_budget(&agent.name) {
@@ -502,6 +619,12 @@ impl Shared {
         }
         out
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Whether `pid` is a live process. If the check itself can't run, assume

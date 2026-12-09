@@ -238,6 +238,16 @@ resumed: not by mail, and not by mail waiting in its Stop hook. You get one
 `blocked` message saying so. To let it continue, raise the cap and message
 it, or attach to it.
 
+## Usage limits
+
+On a Claude subscription, agents draw on your plan's five-hour and weekly
+usage limits. When the limit stops an agent, switchboard pauses it instead of
+failing it: it keeps its task, releases its locks, and resumes on its own a
+few seconds apart from the others once the limit resets. No new agents start
+while agents are paused, and mail for a paused agent waits until it resumes.
+You get one notice per limit hit; `switchboard status` shows `paused` and when
+each agent resumes.
+
 ## Conflicts
 
 Every minute (`SWITCHBOARD_CONFLICT_SECS`; `0` turns it off), the daemon

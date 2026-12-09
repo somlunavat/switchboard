@@ -97,6 +97,8 @@ CREATE TABLE events (
     "ALTER TABLE leases ADD COLUMN ttl_secs INTEGER NOT NULL DEFAULT 1800;",
     // 5: tasks the daemon starts agents on by itself, as slots free up.
     "CREATE TABLE queue (task_id INTEGER PRIMARY KEY REFERENCES tasks(id), queued_at INTEGER NOT NULL);",
+    // 6: agents stopped by the plan's usage limit, resumed when it resets.
+    "ALTER TABLE agents ADD COLUMN paused_until INTEGER;",
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
