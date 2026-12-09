@@ -186,6 +186,21 @@ pub struct SessionContext {
     pub unread: Vec<InboxEntry>,
 }
 
+/// Rows removed by [`crate::Store::prune`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pruned {
+    pub events: usize,
+    pub messages: usize,
+    pub receipts: usize,
+    pub leases: usize,
+}
+
+impl Pruned {
+    pub fn total(&self) -> usize {
+        self.events + self.messages + self.receipts + self.leases
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub now: i64,

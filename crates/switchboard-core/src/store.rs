@@ -677,6 +677,45 @@ impl Store {
         Ok(n)
     }
 
+    /// Delete state older than `days`: events, messages nobody still owes an
+    /// ack on (with their receipts), expired leases, and receipts of reaped
+    /// agents. Tasks are kept whatever their age.
+    pub fn prune(&mut self, days: i64) -> Result<Pruned> {
+        let now = self.now();
+        let cutoff = now - days * 86_400;
+        let tx = self.conn.transaction()?;
+        let events = tx.execute("DELETE FROM events WHERE created_at < ?1", [cutoff])?;
+        // Mail still waiting for its recipient's ack stays however old it is.
+        // Fix the doomed set first: receipts reference messages, and whether
+        // a message is owed an ack depends on the receipts being deleted.
+        tx.execute(
+            "CREATE TEMP TABLE doomed AS SELECT id FROM messages WHERE created_at < ?1 \
+             AND NOT (ack_required AND to_agent NOT LIKE 'topic:%' AND NOT EXISTS \
+             (SELECT 1 FROM receipts r WHERE r.message_id = messages.id \
+             AND r.agent = messages.to_agent AND r.acked_at IS NOT NULL))",
+            [cutoff],
+        )?;
+        let receipts = tx.execute(
+            "DELETE FROM receipts WHERE message_id IN (SELECT id FROM doomed) \
+             OR agent IN (SELECT name FROM agents WHERE reaped_at IS NOT NULL)",
+            [],
+        )?;
+        let messages = tx.execute(
+            "DELETE FROM messages WHERE id IN (SELECT id FROM doomed)",
+            [],
+        )?;
+        tx.execute("DROP TABLE temp.doomed", [])?;
+        let leases = tx.execute("DELETE FROM leases WHERE expires_at <= ?1", [now])?;
+        tx.commit()?;
+        self.conn.execute_batch("PRAGMA optimize;")?;
+        Ok(Pruned {
+            events,
+            messages,
+            receipts,
+            leases,
+        })
+    }
+
     /// Release one lease, or every lease `holder` has.
     pub fn release(&mut self, holder: &str, a: ReleaseArgs) -> Result<Value> {
         let now = self.now();

@@ -26,6 +26,10 @@ const MAX_WAIT_SECS: u64 = 3600;
 
 /// How often the watchdog checks agents' processes.
 const DEFAULT_WATCHDOG_SECS: u64 = 15;
+/// How long finished state is kept; `SWITCHBOARD_RETENTION_DAYS=0` keeps
+/// everything.
+const DEFAULT_RETENTION_DAYS: i64 = 30;
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Shared {
     home: PathBuf,
@@ -72,12 +76,22 @@ pub fn run(home: &Path) -> Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_WATCHDOG_SECS)
         .max(1);
+    let retention = std::env::var("SWITCHBOARD_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_RETENTION_DAYS);
+    shared.prune(retention);
     {
         let shared = shared.clone();
         thread::spawn(move || {
+            let mut pruned = Instant::now();
             loop {
                 thread::sleep(Duration::from_secs(interval));
                 shared.check_processes();
+                if pruned.elapsed() >= PRUNE_EVERY {
+                    shared.prune(retention);
+                    pruned = Instant::now();
+                }
             }
         });
     }
@@ -190,6 +204,22 @@ impl Shared {
     }
 
     /// Fail active agents whose harness process is gone.
+    /// Drop state older than `days` (0 keeps everything). Best effort: a
+    /// failure is logged and retried at the next interval.
+    fn prune(&self, days: i64) {
+        if days <= 0 {
+            return;
+        }
+        match self.lock().prune(days) {
+            Ok(p) if p.total() > 0 => eprintln!(
+                "switchboard: pruned {} events, {} messages, {} receipts, {} leases older than {days}d",
+                p.events, p.messages, p.receipts, p.leases
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("switchboard: prune failed: {e}"),
+        }
+    }
+
     fn check_processes(self: &Arc<Self>) {
         let watched: Vec<(String, i64)> = match self.lock().agents() {
             Ok(agents) => agents
