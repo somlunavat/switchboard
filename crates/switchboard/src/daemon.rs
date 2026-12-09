@@ -1,6 +1,7 @@
 //! The daemon: sole owner of the database. Serves newline-delimited JSON
 //! requests on a Unix socket, one thread per connection.
 
+use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +33,12 @@ const DEFAULT_WATCHDOG_SECS: u64 = 15;
 /// everything.
 const DEFAULT_RETENTION_DAYS: i64 = 30;
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the scheduler looks for queued tasks to start agents on.
+const DEFAULT_SCHEDULE_SECS: u64 = 5;
+/// A spawn not yet visible as a claimed task counts against the limit for
+/// at most this long.
+const LAUNCH_GRACE: Duration = Duration::from_secs(120);
+
 /// How often agents' branches are checked against each other;
 /// `SWITCHBOARD_CONFLICT_SECS=0` turns it off.
 const DEFAULT_CONFLICT_SECS: u64 = 60;
@@ -46,6 +53,9 @@ struct Shared {
     /// Signalled whenever mail is committed; paired with `store`.
     mail: Condvar,
     notifier: Option<Sender<Message>>,
+    /// Tasks the scheduler started an agent on, and when, until the agent
+    /// shows up as having claimed them.
+    launching: Mutex<HashMap<i64, Instant>>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -84,6 +94,7 @@ pub fn run(home: &Path) -> Result<()> {
         store: Mutex::new(store),
         mail: Condvar::new(),
         notifier: notify::start(),
+        launching: Mutex::new(HashMap::new()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -113,6 +124,20 @@ pub fn run(home: &Path) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CONFLICT_SECS);
+    if let Some(repo) = shared.repo.clone() {
+        let shared = shared.clone();
+        let every = std::env::var("SWITCHBOARD_SCHEDULE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_SCHEDULE_SECS)
+            .max(1);
+        thread::spawn(move || {
+            loop {
+                shared.schedule(&repo);
+                thread::sleep(Duration::from_secs(every));
+            }
+        });
+    }
     match shared.repo.clone() {
         Some(repo) if every > 0 => {
             let shared = shared.clone();
@@ -282,6 +307,78 @@ impl Shared {
                 Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
             }
         }
+    }
+
+    /// Start agents on queued tasks that are ready, keeping at most
+    /// `max_agents` working. Each start runs `switchboard spawn`, as a human
+    /// would; one that fails takes its task off the queue and says why.
+    fn schedule(self: &Arc<Self>, repo: &Path) {
+        let Ok(config) = Config::load(repo) else {
+            return;
+        };
+        let (working, ready) = {
+            let store = self.lock();
+            let working = match store.agents() {
+                Ok(a) => a.iter().filter(|a| a.status == AgentStatus::Active).count(),
+                Err(_) => return,
+            };
+            (working, store.queued_ready().unwrap_or_default())
+        };
+        let mut launching = self
+            .launching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let open: std::collections::HashSet<i64> = ready.iter().map(|t| t.id).collect();
+        // Started agents count until their claim shows (the task is no
+        // longer ready) or the grace period passes.
+        launching.retain(|id, at| open.contains(id) && at.elapsed() < LAUNCH_GRACE);
+        let slots = config.max_agents.saturating_sub(working + launching.len());
+        let start: Vec<i64> = ready
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !launching.contains_key(id))
+            .take(slots)
+            .collect();
+        for id in start {
+            launching.insert(id, Instant::now());
+            let shared = self.clone();
+            let repo = repo.to_owned();
+            thread::spawn(move || shared.start(&repo, id));
+        }
+    }
+
+    fn start(self: &Arc<Self>, repo: &Path, id: i64) {
+        let out = std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .args(["spawn", &id.to_string()])
+                .current_dir(repo)
+                .env("SWITCHBOARD_HOME", &self.home)
+                .env_remove("SWITCHBOARD_AGENT")
+                .stdin(Stdio::null())
+                .output()
+        });
+        let why = match out {
+            Ok(o) if o.status.success() => {
+                eprintln!("switchboard: scheduled an agent on #{id}");
+                return;
+            }
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("switchboard: could not start an agent on #{id}: {why}");
+        let mut store = self.lock();
+        let _ = store.unqueue(id);
+        let notice = SendArgs {
+            to: HUMAN.to_owned(),
+            subject: format!("could not start an agent on #{id}"),
+            body: format!("{why}\nThe task is off the queue; `switchboard spawn {id}` retries it."),
+            kind: Kind::Failed,
+            ..Default::default()
+        };
+        if let Err(e) = store.send(HUMAN, notice) {
+            eprintln!("switchboard: could not report it: {e}");
+        }
+        self.after_commit(store);
     }
 
     /// The notice for the human if `agent` has spent its budget

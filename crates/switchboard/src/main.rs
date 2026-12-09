@@ -17,6 +17,7 @@ mod lean;
 mod mcp;
 mod notify;
 mod paths;
+mod plan;
 mod plugin;
 mod reap;
 mod spawn;
@@ -158,6 +159,17 @@ enum Cmd {
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
+    /// Split a goal into tasks with Claude, then on approval queue them:
+    /// agents start on each as it becomes ready, up to max_agents at once.
+    Plan {
+        goal: String,
+        /// Queue the plan without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Extra arguments for claude, after `--` (e.g. -- --model opus).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Land finished agents' work on the base branch, dependencies first:
     /// rebase, run the test command, then fast-forward the base (no remote)
     /// or push for the pull request. Failures go back to the agent.
@@ -197,7 +209,13 @@ enum TaskCmd {
         /// Task ids that must be done first.
         #[arg(long = "depends-on", short = 'd', num_args = 1..)]
         depends_on: Vec<i64>,
+        /// Queue it: the daemon starts an agent on it once it is ready and
+        /// fewer than max_agents are working.
+        #[arg(long, short)]
+        queue: bool,
     },
+    /// Queue open tasks for the scheduler.
+    Queue { ids: Vec<i64> },
     /// List tasks (default: everything not done).
     List {
         #[arg(long)]
@@ -353,12 +371,20 @@ fn run(cli: Invocation) -> Result<()> {
                     body,
                     parent,
                     depends_on,
+                    queue,
                 } => {
-                    let t = c.get(
+                    let t: switchboard_core::model::Task = c.get(
                         "file_task",
                         json!({ "title": title, "body": body, "parent_id": parent, "depends_on": depends_on }),
                     )?;
+                    if queue {
+                        c.call("task_queue", json!({ "ids": [t.id] }))?;
+                    }
                     cli::print_task(&t);
+                }
+                TaskCmd::Queue { ids } => {
+                    let n: usize = c.get("task_queue", json!({ "ids": ids }))?;
+                    println!("queued {n} task(s)");
                 }
                 TaskCmd::List { status, ready, all } => {
                     let tasks: Vec<_> = c.get(
@@ -456,6 +482,9 @@ fn run(cli: Invocation) -> Result<()> {
                 (s.runs > 0).then_some(s.usd)
             });
             Ok(())
+        }
+        Cmd::Plan { goal, yes, args } => {
+            plan::run(&mut connect()?, &plan::Options { goal, yes, args })
         }
         Cmd::Land {
             agents,
