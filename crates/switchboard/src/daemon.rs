@@ -19,6 +19,8 @@ use switchboard_core::api::{Request, Response, dispatch};
 use switchboard_core::model::{Agent, AgentStatus, Message};
 use switchboard_core::{HUMAN, Result as CoreResult, Store};
 
+use crate::config::Config;
+use crate::conflicts::{self, Work};
 use crate::{harness, notify, paths};
 
 /// The Stop hook may wait at most this long in one request.
@@ -30,6 +32,9 @@ const DEFAULT_WATCHDOG_SECS: u64 = 15;
 /// everything.
 const DEFAULT_RETENTION_DAYS: i64 = 30;
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often agents' branches are checked against each other;
+/// `SWITCHBOARD_CONFLICT_SECS=0` turns it off.
+const DEFAULT_CONFLICT_SECS: u64 = 60;
 
 struct Shared {
     home: PathBuf,
@@ -94,6 +99,27 @@ pub fn run(home: &Path) -> Result<()> {
                 }
             }
         });
+    }
+    let every = std::env::var("SWITCHBOARD_CONFLICT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CONFLICT_SECS);
+    // Resolved once: the daemon's working directory may be a worktree that
+    // is later removed.
+    match paths::main_checkout() {
+        Ok(repo) if every > 0 => {
+            let shared = shared.clone();
+            // Its own thread: git on large repositories must not delay the
+            // process watchdog.
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(every));
+                    shared.check_conflicts(&repo);
+                }
+            });
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("switchboard: conflict detection off: {e:#}"),
     }
     for stream in listener.incoming() {
         match stream {
@@ -246,6 +272,45 @@ impl Shared {
                 Ok(false) => {}
                 Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
             }
+        }
+    }
+
+    /// Tell agents whose work collides, and the human when committed work
+    /// will conflict. Each finding is reported once (see `Finding::messages`).
+    fn check_conflicts(self: &Arc<Self>, repo: &Path) {
+        let agents = match self.lock().agents() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("switchboard: conflict check could not list agents: {e}");
+                return;
+            }
+        };
+        let working = |s: AgentStatus| matches!(s, AgentStatus::Active | AgentStatus::Idle);
+        let work: Vec<Work> = agents
+            .iter()
+            .filter(|a| working(a.status))
+            .filter_map(|a| {
+                let worktree = PathBuf::from(a.worktree_path.as_deref()?);
+                let branch = a.branch.clone()?;
+                worktree.is_dir().then(|| Work {
+                    agent: a.name.clone(),
+                    branch,
+                    worktree,
+                })
+            })
+            .collect();
+        if work.len() < 2 {
+            return;
+        }
+        let config = Config::load(repo).unwrap_or_default();
+        for finding in conflicts::scan(repo, &work, |f| config.is_shared(f)) {
+            let mut store = self.lock();
+            for (from, msg) in finding.messages() {
+                if let Err(e) = store.send(&from, msg) {
+                    eprintln!("switchboard: could not report a conflict: {e}");
+                }
+            }
+            self.after_commit(store);
         }
     }
 
