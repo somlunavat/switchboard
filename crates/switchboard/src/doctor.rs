@@ -232,7 +232,11 @@ fn claude() -> Vec<Check> {
             "install it: https://claude.com/claude-code",
         )];
     };
-    let mut out = vec![Check::ok("Claude Code", v), plugin(&bin), shared_cache(&bin)];
+    let mut out = vec![
+        Check::ok("Claude Code", v),
+        plugin(&bin),
+        shared_cache(&bin),
+    ];
     if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
         out.push(Check::ok("Claude login", "ANTHROPIC_API_KEY is set"));
         return out;
@@ -278,7 +282,10 @@ fn shared_cache(bin: &str) -> Check {
     } else {
         Check::fail(
             "prompt cache",
-            format!("this Claude Code has no {}", crate::harness::SHARED_CACHE_FLAG),
+            format!(
+                "this Claude Code has no {}",
+                crate::harness::SHARED_CACHE_FLAG
+            ),
             "claude update, or set SWITCHBOARD_SHARED_CACHE=0",
         )
     }
