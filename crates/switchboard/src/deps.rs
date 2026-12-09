@@ -122,14 +122,14 @@ mod tests {
                     fs::read_to_string(main.join("node_modules/left-pad/index.js")).unwrap(),
                     "v1"
                 );
+                // Already present: left alone.
+                assert!(share(&main, &wt).is_empty());
             }
             [Shared::Unsupported("node_modules")] => {
                 assert!(!wt.join("node_modules").exists(), "no partial copy");
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Already present: left alone.
-        assert!(share(&main, &wt).is_empty());
         let _ = fs::remove_dir_all(&main);
         let _ = fs::remove_dir_all(&wt);
     }
