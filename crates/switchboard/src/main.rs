@@ -12,6 +12,7 @@ mod deps;
 mod doctor;
 mod harness;
 mod hooks;
+mod land;
 mod lean;
 mod mcp;
 mod notify;
@@ -157,6 +158,19 @@ enum Cmd {
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
+    /// Land finished agents' work on the base branch, dependencies first:
+    /// rebase, run the test command, then fast-forward the base (no remote)
+    /// or push for the pull request. Failures go back to the agent.
+    Land {
+        /// Only these agents (default: every finished agent with commits).
+        agents: Vec<String>,
+        /// Also merge the pull requests with gh.
+        #[arg(long)]
+        merge: bool,
+        /// Show the order and what would happen, changing nothing.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+    },
     /// Take over an agent's session in a new terminal (tmux or Terminal);
     /// quitting it there hands the agent back.
     Attach { agent: String },
@@ -443,6 +457,18 @@ fn run(cli: Invocation) -> Result<()> {
             });
             Ok(())
         }
+        Cmd::Land {
+            agents,
+            merge,
+            dry_run,
+        } => land::run(
+            &mut connect()?,
+            &land::Options {
+                agents,
+                merge,
+                dry_run,
+            },
+        ),
         Cmd::Attach { agent } => {
             let mut c = connect()?;
             let opened = attach::attach(&home, &agent, |op, a| c.get(op, a))?;

@@ -88,6 +88,28 @@ To get pushed to your phone when an agent needs a decision, is blocked, fails
 or finishes, set `SWITCHBOARD_NTFY_TOPIC` (an [ntfy.sh](https://ntfy.sh) topic),
 or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
 
+## Landing work
+
+```sh
+switchboard land --dry-run   # the order, changing nothing
+switchboard land             # every finished agent with commits
+switchboard land --merge     # with a remote: also merge the pull requests
+```
+
+`land` handles agents that are idle or done, with every change committed,
+dependencies first. For each one it:
+1. rebases the agent's branch onto the base, in the agent's worktree;
+2. runs the `test` command from `.switchboard.toml` there;
+3. lands it:
+   - Without a git remote, it fast-forwards the base branch, and your
+     checkout too if the base is checked out there and clean.
+   - With a remote, it pushes the rebased branch so the pull request is up
+     to date, and merges it with `gh` only when you pass `--merge`. The next
+     agent then rebases onto what was just merged.
+
+A rebase conflict or failing test is aborted, and goes to the agent as mail
+saying what failed. The mail resumes the agent to fix it.
+
 ## Cleaning up
 
 ```sh

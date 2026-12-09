@@ -31,7 +31,7 @@ pub struct Options {
 
 /// How an agent can deliver its work, decided from the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Publish {
+pub enum Publish {
     /// A remote and an authenticated gh: push and open a pull request.
     PullRequest,
     /// A remote but no gh: push the branch; the human opens the PR.
@@ -41,7 +41,7 @@ enum Publish {
 }
 
 impl Publish {
-    fn detect() -> Self {
+    pub fn detect() -> Self {
         let has_remote = paths::git(None, &["remote"]).is_ok_and(|r| !r.is_empty());
         if !has_remote {
             return Self::Local;
