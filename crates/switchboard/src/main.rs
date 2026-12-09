@@ -1,6 +1,7 @@
 //! switchboard: one binary, one SQLite file, one MCP server for coordinating
 //! parallel coding agents.
 
+mod activity;
 mod cli;
 mod client;
 mod config;
@@ -148,6 +149,13 @@ enum Cmd {
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
+    /// Show what an agent has been doing: its messages and tool calls.
+    Logs {
+        agent: String,
+        /// Keep printing as the agent works.
+        #[arg(long, short)]
+        follow: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -406,6 +414,21 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Status => {
             cli::print_status(&connect()?.get("status", Value::Null)?);
             Ok(())
+        }
+        Cmd::Logs { agent, follow } => {
+            let status: switchboard_core::model::Status = connect()?.get("status", Value::Null)?;
+            let worktree = status
+                .agents
+                .iter()
+                .find(|a| a.name == agent)
+                .and_then(|a| a.worktree_path.clone());
+            let log = harness::log_path(&home, &agent);
+            activity::print(
+                &log,
+                worktree.as_deref(),
+                follow,
+                &mut std::io::stdout().lock(),
+            )
         }
     }
 }

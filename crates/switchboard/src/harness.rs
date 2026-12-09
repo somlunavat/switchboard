@@ -225,13 +225,14 @@ impl Harness for ClaudeCode {
             cmd.arg(l.prompt);
             return Err(cmd.exec()).context("failed to exec claude");
         }
-        cmd.args(["-p", l.prompt]);
+        cmd.args(["-p", l.prompt]).args(stream_json(l.args));
         spawn_detached(cmd, l.home, &l.agent.name).map(Some)
     }
 
     fn resume(&self, l: &Launch, session_id: &str) -> Result<Child> {
         let mut cmd = self.command(l)?;
-        cmd.args(["--resume", session_id, "-p", l.prompt]);
+        cmd.args(["--resume", session_id, "-p", l.prompt])
+            .args(stream_json(l.args));
         spawn_detached(cmd, l.home, &l.agent.name)
     }
 
@@ -273,6 +274,16 @@ impl Harness for ClaudeCode {
         fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
         exclude_from_git(dir, ".claude/settings.local.json");
         Ok(())
+    }
+}
+
+/// Log headless runs as stream-json events, which `activity` reads, unless
+/// the user chose an output format.
+fn stream_json(extra: &[String]) -> &'static [&'static str] {
+    if extra.iter().any(|a| a.starts_with("--output-format")) {
+        &[]
+    } else {
+        &["--output-format", "stream-json", "--verbose"]
     }
 }
 

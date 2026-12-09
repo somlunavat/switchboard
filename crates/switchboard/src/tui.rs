@@ -4,6 +4,7 @@
 //! The state and key handling in [`App`] are pure, so they are tested
 //! without a terminal; [`run`] does the IO.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -151,6 +152,8 @@ struct App {
     inbox: Vec<InboxEntry>,
     leases: Vec<Lease>,
     events: Vec<LogEvent>,
+    /// Each working agent's latest text or tool call, from its log.
+    activity: HashMap<String, String>,
     focus: Pane,
     selected: [usize; 4],
     mode: Mode,
@@ -168,6 +171,7 @@ impl App {
             inbox: Vec::new(),
             leases: Vec::new(),
             events: Vec::new(),
+            activity: HashMap::new(),
             focus: Pane::Agents,
             selected: [0; 4],
             mode: Mode::Normal,
@@ -198,6 +202,16 @@ impl App {
         match snapshot {
             Ok((s, inbox)) => {
                 self.load(s, inbox);
+                self.activity = self
+                    .agents
+                    .iter()
+                    .filter(|a| matches!(a.status, AgentStatus::Active | AgentStatus::Idle))
+                    .filter_map(|a| {
+                        let log = crate::harness::log_path(&conn.home, &a.name);
+                        let doing = crate::activity::latest(&log, a.worktree_path.as_deref())?;
+                        Some((a.name.clone(), doing))
+                    })
+                    .collect();
                 self.offline = None;
             }
             Err(e) => self.offline = Some(format!("{e:#}")),
@@ -470,6 +484,11 @@ impl App {
             field("worktree", a.worktree_path.as_deref().unwrap_or("-")),
             field("pid", &a.pid.map_or("-".into(), |p| p.to_string())),
             field("session", a.session_id.as_deref().unwrap_or("-")),
+            field(
+                "doing",
+                self.activity.get(&a.name).map_or("-", String::as_str),
+            ),
+            Line::from(format!("  full log: switchboard logs {} -f", a.name)).dim(),
             Line::default(),
         ];
         let tasks: Vec<_> = self
@@ -654,7 +673,7 @@ impl App {
                     Span::styled(a.status.as_str(), agent_style(a.status)),
                     Span::raw(task),
                     Span::raw(ago(self.now, a.last_seen_at)).dim(),
-                    Span::raw(a.branch.clone().unwrap_or_default()).dim(),
+                    Span::raw(self.activity.get(&a.name).cloned().unwrap_or_default()),
                 ])
             })
             .collect();
@@ -668,7 +687,7 @@ impl App {
                 ("status", Constraint::Length(7)),
                 ("task", Constraint::Length(5)),
                 ("seen", Constraint::Length(8)),
-                ("branch", Constraint::Fill(1)),
+                ("doing", Constraint::Fill(1)),
             ],
             rows,
         );
@@ -978,8 +997,12 @@ mod tests {
 
     #[test]
     fn renders_every_pane() {
-        let s = screen(&app());
+        let mut app = app();
+        app.activity
+            .insert("agent-1".into(), "Edit src/calc.py".into());
+        let s = screen(&app);
         for want in [
+            "Edit src/calc.py",
             "2 agents (1 active)",
             "agent-1",
             "failed",
