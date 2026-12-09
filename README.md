@@ -218,6 +218,12 @@ Agents' tools call them leases; the human CLI calls them locks.
 - **PostToolUse** adds a one-line notice when new mail arrives. It also renews
   the agent's locks once less than half their length remains. An agent that
   goes idle, finishes or fails stops renewing, so its locks expire.
+  In agents switchboard starts, it also cuts long Bash output before the model
+  sees it: past `max_output_lines` (200 by default; `0` keeps everything) the
+  agent gets the first quarter and the last three quarters of that, with a
+  note to rerun through `grep`, `head` or `tail` for the rest. Every later
+  turn re-reads earlier tool output, so a long test log otherwise costs again
+  on each one. Your own sessions are never trimmed.
 - **PreToolUse** locks a file for the agent the first time it edits it, so
   two agents can't change the same file without knowing. It denies edits
   under a path another agent holds exclusively, and names the holder. Files

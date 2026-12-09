@@ -46,7 +46,7 @@ pub fn run(event: Event, plugin: bool) -> Result<()> {
     let mut client = Client::connect(&home, &agent)?;
     let output = match event {
         Event::SessionStart => session_start(&mut client, &agent, &input, plugin)?,
-        Event::PostToolUse => post_tool_use(&mut client)?,
+        Event::PostToolUse => post_tool_use(&mut client, &input)?,
         Event::PreToolUse => pre_tool_use(&mut client, &input)?,
         Event::Stop => stop(&mut client, &input, || Client::connect(&home, &agent))?,
     };
@@ -110,25 +110,113 @@ fn session_start(
     Ok(Some(context("SessionStart", lines.join("\n"))))
 }
 
-fn post_tool_use(client: &mut Client) -> Result<Option<Value>> {
+fn post_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
     let mail: Vec<Message> = client.get("heartbeat", Value::Null)?;
-    if mail.is_empty() {
-        return Ok(None);
+    let mut out = json!({ "hookEventName": "PostToolUse" });
+    if !mail.is_empty() {
+        let summary = mail
+            .iter()
+            .map(|m| {
+                format!(
+                    "#{} from {} [{}] \"{}\"",
+                    m.id, m.from_agent, m.kind, m.subject
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        out["additionalContext"] = json!(format!(
+            "switchboard: new mail: {summary}. Call `read` to open it."
+        ));
     }
-    let summary = mail
-        .iter()
-        .map(|m| {
-            format!(
-                "#{} from {} [{}] \"{}\"",
-                m.id, m.from_agent, m.kind, m.subject
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    Ok(Some(context(
-        "PostToolUse",
-        format!("switchboard: new mail: {summary}. Call `read` to open it."),
-    )))
+    // Only agents switchboard started: the human's own sessions see all.
+    if env::var_os("SWITCHBOARD_WORKTREE").is_some()
+        && let Some(trimmed) = trim_bash_output(input)
+    {
+        out["updatedToolOutput"] = trimmed;
+    }
+    Ok(
+        (out.as_object().is_some_and(|o| o.len() > 1))
+            .then(|| json!({ "hookSpecificOutput": out })),
+    )
+}
+
+/// Output longer than this many characters is cut even when its lines fit:
+/// about 10k tokens.
+const MAX_OUTPUT_CHARS: usize = 40_000;
+/// Below this many lines, output is never trimmed, so short output does not
+/// pay for reading the config.
+const MIN_TRIM_LINES: usize = 50;
+
+/// A Bash result with long stdout or stderr cut to its start and end, or
+/// None if nothing needs cutting. Every agent turn re-reads what earlier
+/// tools returned, so a 5,000-line test log costs on every later turn.
+fn trim_bash_output(input: &Value) -> Option<Value> {
+    if input["tool_name"] != "Bash" {
+        return None;
+    }
+    let response = input["tool_response"].as_object()?;
+    let long = |k: &str| {
+        response
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() > MAX_OUTPUT_CHARS || s.lines().count() > MIN_TRIM_LINES)
+    };
+    if !long("stdout") && !long("stderr") {
+        return None;
+    }
+    let max_lines = Config::current().unwrap_or_default().max_output_lines();
+    if max_lines == 0 {
+        return None;
+    }
+    let mut out = response.clone();
+    let mut changed = false;
+    for k in ["stdout", "stderr"] {
+        if let Some(t) = response
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(|s| trim(s, max_lines))
+        {
+            out.insert(k.to_owned(), json!(t));
+            changed = true;
+        }
+    }
+    changed.then_some(Value::Object(out))
+}
+
+/// `text` cut to its first quarter and last three quarters of `max_lines`
+/// (compile errors come first, test summaries last), then to
+/// `MAX_OUTPUT_CHARS`. None if it already fits.
+fn trim(text: &str, max_lines: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = if lines.len() > max_lines {
+        let head = max_lines / 4;
+        let tail = max_lines - head;
+        format!(
+            "{}\n[switchboard: {} lines cut to save context; rerun piped through grep, head or tail to see them]\n{}",
+            lines[..head].join("\n"),
+            lines.len() - head - tail,
+            lines[lines.len() - tail..].join("\n")
+        )
+    } else {
+        text.to_owned()
+    };
+    if out.len() > MAX_OUTPUT_CHARS {
+        let cut = |i: usize| {
+            (0..=i)
+                .rev()
+                .find(|&j| out.is_char_boundary(j))
+                .unwrap_or(0)
+        };
+        let head = cut(MAX_OUTPUT_CHARS / 4);
+        let tail = cut(out.len() - (MAX_OUTPUT_CHARS - MAX_OUTPUT_CHARS / 4));
+        out = format!(
+            "{}\n[switchboard: {} characters cut to save context]\n{}",
+            &out[..head],
+            tail - head,
+            &out[tail..]
+        );
+    }
+    (out != text).then_some(out)
 }
 
 fn pre_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
@@ -331,5 +419,31 @@ mod tests {
         assert!(out.chars().count() <= MAX_BODY_CHARS);
         assert!(out.contains("More mail: #3"));
         assert!(out.contains("call `ack` with id 1"));
+    }
+
+    #[test]
+    fn long_output_keeps_its_start_and_end() {
+        let text: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
+        let t = trim(&text, 200).unwrap();
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 201);
+        assert_eq!((lines[0], lines[49]), ("line 1", "line 50"));
+        assert!(lines[50].contains("800 lines cut"), "{}", lines[50]);
+        assert_eq!((lines[51], lines[200]), ("line 851", "line 1000"));
+        assert_eq!(trim("short\noutput\n", 200), None);
+
+        // A few enormous lines are cut by characters, on char boundaries.
+        let wide = "é".repeat(30_000);
+        let t = trim(&wide, 200).unwrap();
+        assert!(t.len() < MAX_OUTPUT_CHARS + 100 && t.contains("characters cut"));
+
+        let input = |stdout: &str| json!({"tool_name": "Bash", "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false}});
+        let out = trim_bash_output(&input(&text)).unwrap();
+        assert!(out["stdout"].as_str().unwrap().contains("lines cut"));
+        assert_eq!(out["interrupted"], false, "the rest of the result is kept");
+        assert!(trim_bash_output(&input("ok\n")).is_none());
+        let mut read = input(&text);
+        read["tool_name"] = json!("Read");
+        assert!(trim_bash_output(&read).is_none(), "only Bash output");
     }
 }
