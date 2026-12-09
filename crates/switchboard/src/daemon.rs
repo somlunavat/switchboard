@@ -444,7 +444,9 @@ impl Shared {
         // Started agents count until their claim shows (the task is no
         // longer ready) or the grace period passes.
         launching.retain(|id, at| open.contains(id) && at.elapsed() < LAUNCH_GRACE);
-        let slots = config.max_agents.saturating_sub(working + launching.len());
+        let slots = config
+            .max_agents()
+            .saturating_sub(working + launching.len());
         let start: Vec<i64> = ready
             .iter()
             .map(|t| t.id)

@@ -49,6 +49,7 @@ impl Home {
     fn cmd(&self, agent: Option<&str>) -> Command {
         let mut c = Command::new(BIN);
         c.env("SWITCHBOARD_HOME", &self.dir)
+            .env("SWITCHBOARD_PLAN", "api")
             .env_remove("SWITCHBOARD_AGENT")
             .env_remove("SWITCHBOARD_HEADLESS")
             .env_remove("SWITCHBOARD_WORKTREE")

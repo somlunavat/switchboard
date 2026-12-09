@@ -237,20 +237,19 @@ fn claude() -> Vec<Check> {
         out.push(Check::ok("Claude login", "ANTHROPIC_API_KEY is set"));
         return out;
     }
-    let status = Command::new(&bin)
-        .args(["auth", "status"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-    out.push(match status {
-        Some(s) if s["loggedIn"] == true => Check::ok(
-            "Claude login",
-            format!(
-                "logged in ({})",
-                s["authMethod"].as_str().unwrap_or("unknown method")
-            ),
-        ),
+    out.push(match crate::account::status() {
+        Some(s) if s["loggedIn"] == true => {
+            let plan = crate::account::Plan::from_status(&s);
+            Check::ok(
+                "Claude login",
+                format!(
+                    "logged in ({}, {}): {} agents at once unless max_agents is set",
+                    s["authMethod"].as_str().unwrap_or("unknown method"),
+                    plan.name(),
+                    plan.default_max_agents()
+                ),
+            )
+        }
         Some(_) => Check::fail("Claude login", "not logged in", "claude auth login"),
         // Older Claude Code without `auth status`: cannot tell, so do not block.
         None => Check::warn(

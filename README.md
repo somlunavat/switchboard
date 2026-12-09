@@ -35,7 +35,7 @@ everyone running agents on the repo shares the settings:
 base = "main"
 setup = "uv sync"        # runs in each new worktree before its agent starts
 test = "cargo test"      # agents run it before finishing; work lands only when it passes
-max_agents = 4
+max_agents = 3           # default follows your Claude plan: Pro 2, Max 3, Ultra 5
 
 [locks]
 shared = ["Cargo.lock", "package.json"]   # never locked automatically
@@ -247,6 +247,11 @@ few seconds apart from the others once the limit resets. No new agents start
 while agents are paused, and mail for a paused agent waits until it resumes.
 You get one notice per limit hit; `switchboard status` shows `paused` and when
 each agent resumes.
+
+Every agent draws on the same window, so how many run at once follows your
+plan unless `max_agents` is set: 2 on Pro, 3 on Max, Team and Enterprise, 5
+on Ultra, 4 with an API key. `switchboard doctor` shows the plan it found;
+`SWITCHBOARD_PLAN` overrides it.
 
 ## Conflicts
 

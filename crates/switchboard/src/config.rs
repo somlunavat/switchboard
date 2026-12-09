@@ -30,7 +30,7 @@ pub const DEFAULT_SHARED: &[&str] = &[
     "README.md",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Branch agents start from and work lands on. Default: the branch
@@ -43,8 +43,10 @@ pub struct Config {
     /// Command that must pass before work lands; agents are told to run it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
-    /// Most agents the scheduler runs at once.
-    pub max_agents: usize,
+    /// Most agents the scheduler runs at once. Default: by Claude plan
+    /// (see `account::Plan::default_max_agents`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agents: Option<usize>,
     pub locks: Locks,
     pub budget: Budget,
 }
@@ -62,19 +64,6 @@ pub struct Budget {
     /// Spend after which an agent is no longer resumed, in USD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_agent_usd: Option<f64>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            base: None,
-            setup: None,
-            test: None,
-            max_agents: 4,
-            locks: Locks::default(),
-            budget: Budget::default(),
-        }
-    }
 }
 
 impl Default for Locks {
@@ -103,6 +92,12 @@ impl Config {
     /// The config of the repository the current directory is in.
     pub fn current() -> Result<Self> {
         Self::load(&crate::paths::main_checkout()?)
+    }
+
+    /// Most agents to run at once: `max_agents`, else the plan's default.
+    pub fn max_agents(&self) -> usize {
+        self.max_agents
+            .unwrap_or_else(|| crate::account::plan().default_max_agents())
     }
 
     /// The branch work starts from and lands on: `base`, else the branch
@@ -136,7 +131,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let c: Self = toml::from_str(text)?;
-        anyhow::ensure!(c.max_agents >= 1, "max_agents must be at least 1");
+        anyhow::ensure!(c.max_agents != Some(0), "max_agents must be at least 1");
         if let Some(b) = c.budget.per_agent_usd {
             anyhow::ensure!(b > 0.0, "budget.per_agent_usd must be positive");
         }
@@ -158,8 +153,13 @@ impl Config {
         s.push_str(&opt("setup", &self.setup, "npm ci"));
         s.push_str("# Must pass before work lands; agents run it before they finish.\n");
         s.push_str(&opt("test", &self.test, "npm test"));
-        s.push_str("# Most agents running at once.\n");
-        s.push_str(&format!("max_agents = {}\n\n", self.max_agents));
+        s.push_str(
+            "# Most agents running at once. Default: by Claude plan (Pro 2, Max 3, Ultra 5).\n",
+        );
+        match self.max_agents {
+            Some(n) => s.push_str(&format!("max_agents = {n}\n\n")),
+            None => s.push_str("# max_agents = 3\n\n"),
+        }
         s.push_str("[locks]\n# Never locked automatically when an agent edits them.\nshared = [\n");
         for g in &self.locks.shared {
             s.push_str(&format!("  {},\n", quote(g)));
@@ -185,7 +185,7 @@ mod tests {
     fn missing_fields_take_defaults() {
         let c = Config::parse("test = \"cargo test\"").unwrap();
         assert_eq!(c.test.as_deref(), Some("cargo test"));
-        assert_eq!(c.max_agents, 4);
+        assert_eq!(c.max_agents, None);
         assert!(c.locks.shared.contains(&"Cargo.lock".to_owned()));
         assert_eq!(Config::parse("").unwrap(), Config::default());
     }
