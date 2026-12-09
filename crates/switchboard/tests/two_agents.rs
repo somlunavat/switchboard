@@ -864,3 +864,95 @@ fn daemon_reports_conflicts_once() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn attach_takes_over_and_detach_hands_back() {
+    let env = Env::new("attach");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // A stand-in headless agent: records its session through the real
+    // hook and its pid, then keeps running like an agent at work.
+    let fake = base.join("claude");
+    let pid_file = base.join("agent.pid");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho $$ > {}\necho '{{\"session_id\":\"sess-9\"}}' | {BIN} hook session-start >/dev/null\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        env.cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_TERMINAL", "print")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(run(&["spawn", "work"]).status.success());
+
+    // Attach as soon as the agent has a session to attach to.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let out = run(&["attach", "agent-1"]);
+        if out.status.success() || std::time::Instant::now() > deadline {
+            break out;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = text(&out);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("--resume sess-9"), "{stdout}");
+    assert!(stdout.contains("SWITCHBOARD_AGENT=agent-1"), "{stdout}");
+    assert!(stdout.contains("detach agent-1"), "{stdout}");
+    // The headless run was stopped, and that is not taken for a crash.
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "headless process {pid} still running");
+    let status = text(&run(&["status"]));
+    assert!(
+        status
+            .lines()
+            .any(|l| l.contains("agent-1") && l.contains("active")),
+        "{status}"
+    );
+
+    assert!(run(&["detach", "agent-1"]).status.success());
+    let status = text(&run(&["status"]));
+    assert!(
+        status
+            .lines()
+            .any(|l| l.contains("agent-1") && l.contains("idle")),
+        "{status}"
+    );
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

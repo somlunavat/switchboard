@@ -110,7 +110,7 @@ still waiting for an ack is kept, and so are all tasks.
 
 ## Dashboard
 
-`switchboard ui` is a live view of the same state in your terminal: agents
+`switchboard` on its own (or `switchboard ui`) opens a live view of the same state in your terminal: agents
 and what each is doing right now, open tasks, your inbox, locks and recent
 events, refreshed every second.
 
@@ -118,10 +118,21 @@ events, refreshed every second.
 tab / 1-4   switch pane            n   file a task
 j k         move                   s   spawn an agent on the selected open task
 enter       agent, task or message r   reply to the selected message
-?           all keys               a   ack the selected message
+?           all keys               a   ack the selected message (inbox)
+d           what an agent changed  a   attach to the selected agent (agents)
 ```
 
-It reattaches if the daemon restarts, but never starts one on its own.
+Mail that waits on you (decisions, blockers, failures and questions) is
+listed first and counted in the header. The dashboard starts the daemon if
+needed, and reattaches if it restarts.
+
+`switchboard attach <agent>` (or `a` in the dashboard) takes over an agent's
+session. It stops the headless run and opens `claude --resume` with the
+agent's tools, hooks and permissions, in a new tmux window when you're in
+tmux, or a new Terminal window on macOS. Anywhere else, it prints the command
+to run. Quit claude there and the agent is handed back: it goes idle, and the
+next mail resumes it headlessly. Set `SWITCHBOARD_TERMINAL` to `tmux`,
+`terminal` or `print` to choose.
 
 Headless agents log Claude Code's `stream-json` events. `switchboard logs
 <agent>` turns them into a readable transcript of what the agent said, each

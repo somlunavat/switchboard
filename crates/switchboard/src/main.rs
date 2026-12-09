@@ -2,6 +2,7 @@
 //! parallel coding agents.
 
 mod activity;
+mod attach;
 mod cli;
 mod client;
 mod config;
@@ -46,7 +47,14 @@ struct Cli {
         value_name = "AGENT"
     )]
     agent: Option<String>,
+    /// Without a command, opens the dashboard.
     #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+/// A parsed command line, with the default command filled in.
+struct Invocation {
+    agent: Option<String>,
     cmd: Cmd,
 }
 
@@ -149,6 +157,11 @@ enum Cmd {
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
+    /// Take over an agent's session in a new terminal (tmux or Terminal);
+    /// quitting it there hands the agent back.
+    Attach { agent: String },
+    /// Hand an attached agent back (run for you when its terminal session ends).
+    Detach { agent: String },
     /// Show what an agent has been doing: its messages and tool calls.
     Logs {
         agent: String,
@@ -231,7 +244,16 @@ enum LockCmd {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let Cli { agent, cmd } = Cli::parse();
+    let cmd = match cmd {
+        Some(cmd) => cmd,
+        None if std::io::stdout().is_terminal() => Cmd::Ui,
+        None => {
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            return ExitCode::SUCCESS;
+        }
+    };
+    let cli = Invocation { agent, cmd };
     // Hooks fail open: a broken coordinator must not wedge an agent.
     if let Cmd::Hook { event, plugin } = cli.cmd {
         if let Err(e) = hooks::run(event, plugin) {
@@ -263,7 +285,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Invocation) -> Result<()> {
     let home = paths::home()?;
     let me = cli.agent.clone().unwrap_or_else(|| HUMAN.to_owned());
     let connect = || Client::connect(&home, &me);
@@ -409,10 +431,24 @@ fn run(cli: Cli) -> Result<()> {
             if !std::io::stdout().is_terminal() {
                 anyhow::bail!("switchboard ui needs a terminal; use switchboard status instead");
             }
+            // Start the daemon if needed; the dashboard then reattaches on
+            // its own if it restarts.
+            connect()?;
             tui::run(&home, &me)
         }
         Cmd::Status => {
             cli::print_status(&connect()?.get("status", Value::Null)?);
+            Ok(())
+        }
+        Cmd::Attach { agent } => {
+            let mut c = connect()?;
+            let opened = attach::attach(&home, &agent, |op, a| c.get(op, a))?;
+            println!("{agent}: {opened}");
+            Ok(())
+        }
+        Cmd::Detach { agent } => {
+            connect()?.call("agent_detach", json!({ "name": agent }))?;
+            println!("{agent} is back under switchboard; mail resumes it");
             Ok(())
         }
         Cmd::Logs { agent, follow } => {

@@ -119,6 +119,8 @@ enum Action {
     Reply(i64, String),
     FileTask(String),
     Spawn(i64),
+    Diff(String),
+    Attach(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +189,9 @@ impl App {
         self.leases = s.leases;
         self.events = s.events;
         self.inbox = inbox;
+        // What waits on the human first, newest first within each group.
+        self.inbox
+            .sort_by_key(|m| (!waits_on_you(m.kind), std::cmp::Reverse(m.created_at)));
         for p in PANES {
             let len = self.len(p);
             let sel = &mut self.selected[p as usize];
@@ -351,6 +356,18 @@ impl App {
                 Pane::Inbox => return self.selected_mail().map(|m| Action::OpenMessage(m.id)),
                 Pane::Leases => {}
             },
+            KeyCode::Char('d') if self.focus == Pane::Agents => {
+                return self
+                    .agents
+                    .get(self.sel())
+                    .map(|a| Action::Diff(a.name.clone()));
+            }
+            KeyCode::Char('a') if self.focus == Pane::Agents => {
+                return self
+                    .agents
+                    .get(self.sel())
+                    .map(|a| Action::Attach(a.name.clone()));
+            }
             KeyCode::Char('a') if self.focus == Pane::Inbox => {
                 return self.selected_mail().map(|m| Action::Ack(m.id));
             }
@@ -401,10 +418,94 @@ impl App {
                 spawn_agent(conn.home.clone(), id, tx.clone());
                 Ok(())
             }
+            Action::Diff(name) => self.show_diff(&name),
+            Action::Attach(name) => {
+                let home = conn.home.clone();
+                crate::attach::attach(&home, &name, |op, a| conn.get(op, a)).map(|opened| {
+                    match opened {
+                        crate::attach::Opened::Print(line) => {
+                            self.mode = Mode::Detail {
+                                title: format!("attach {name}"),
+                                lines: vec![
+                                    Line::from("Run this in a terminal; quitting claude hands the agent back:"),
+                                    Line::default(),
+                                    Line::from(line),
+                                ],
+                                scroll: 0,
+                                message: None,
+                            };
+                        }
+                        other => self.flash(format!("{name}: {other}")),
+                    }
+                })
+            }
         };
         if let Err(e) = result {
             self.flash(format!("{e:#}"));
         }
+    }
+
+    /// Everything the agent changed since its branch left the base,
+    /// uncommitted work included.
+    fn show_diff(&mut self, name: &str) -> Result<()> {
+        let a = self
+            .agents
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| anyhow::anyhow!("no agent `{name}`"))?;
+        let wt = a
+            .worktree_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("{name} has no worktree"))?;
+        let wt = Path::new(wt);
+        let base = crate::config::Config::current()?.base_branch()?;
+        let fork = crate::paths::git(Some(wt), &["merge-base", "HEAD", &base])?;
+        let stat = crate::paths::git(Some(wt), &["diff", "--stat", &fork])?;
+        let patch = crate::paths::git(Some(wt), &["diff", &fork])?;
+        let untracked =
+            crate::paths::git(Some(wt), &["ls-files", "--others", "--exclude-standard"])?;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if stat.is_empty() && untracked.is_empty() {
+            lines.push(Line::from(format!("no changes since {base}")).dim());
+        }
+        lines.extend(stat.lines().map(|l| Line::from(l.to_owned())));
+        for f in untracked.lines() {
+            lines.push(Line::from(format!(" {f} (new, untracked)")).green());
+        }
+        lines.push(Line::default());
+        const MAX_LINES: usize = 3000;
+        for l in patch.lines().take(MAX_LINES) {
+            let line = Line::from(l.to_owned());
+            lines.push(
+                if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") {
+                    line.bold()
+                } else if l.starts_with('+') {
+                    line.green()
+                } else if l.starts_with('-') {
+                    line.red()
+                } else if l.starts_with("@@") {
+                    line.cyan()
+                } else {
+                    line
+                },
+            );
+        }
+        if patch.lines().count() > MAX_LINES {
+            lines.push(
+                Line::from(format!(
+                    "… cut at {MAX_LINES} lines; see git diff {fork} in {}",
+                    wt.display()
+                ))
+                .dim(),
+            );
+        }
+        self.mode = Mode::Detail {
+            title: format!("{name}: changes since {base}"),
+            lines,
+            scroll: 0,
+            message: None,
+        };
+        Ok(())
     }
 
     fn show_message(&mut self, m: &Message) {
@@ -586,6 +687,7 @@ impl App {
             .iter()
             .filter(|a| a.status == AgentStatus::Active)
             .count();
+        let waiting = self.inbox.iter().filter(|m| waits_on_you(m.kind)).count();
         let mut spans = vec![
             Span::styled(" switchboard ", Style::new().bold().reversed()),
             Span::raw(format!(
@@ -596,6 +698,12 @@ impl App {
                 self.leases.len()
             )),
         ];
+        if waiting > 0 {
+            spans.push(Span::styled(
+                format!("  {waiting} waiting on you"),
+                Style::new().fg(Color::Yellow).bold(),
+            ));
+        }
         if self.me != switchboard_core::HUMAN {
             spans.push(Span::raw(format!("  as {}", self.me)).dim());
         }
@@ -612,7 +720,7 @@ impl App {
             return Line::from(format!(" {msg}")).yellow();
         }
         let hint = match self.focus {
-            Pane::Agents => "enter details",
+            Pane::Agents => "enter details · d diff · a attach",
             Pane::Tasks => "enter details · s spawn agent",
             Pane::Inbox => "enter read · r reply · a ack",
             Pane::Leases => "",
@@ -857,15 +965,25 @@ fn centered(area: Rect, w_pct: u16, height: u16) -> Rect {
     }
 }
 
+/// Mail that needs the human to act: decisions, blockers, failures, questions.
+fn waits_on_you(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::NeedsDecision | Kind::Blocked | Kind::Failed | Kind::Question
+    )
+}
+
 fn help_lines() -> Vec<Line<'static>> {
     [
         ("tab / 1-4", "switch pane"),
         ("j k / ↑ ↓", "move"),
         ("enter", "details: agent, task or message"),
         ("n", "file a new task"),
-        ("s", "spawn an agent on the selected open task"),
-        ("r", "reply to the selected message"),
-        ("a", "ack the selected message"),
+        ("s", "tasks: spawn an agent on the selected open task"),
+        ("d", "agents: what the selected agent changed (diff)"),
+        ("a", "agents: take over the agent in a terminal (attach)"),
+        ("r", "inbox: reply to the selected message"),
+        ("a", "inbox: ack the selected message"),
         ("g", "refresh now (also every second)"),
         ("q / esc", "quit"),
     ]
@@ -969,7 +1087,10 @@ mod tests {
         serde_json::from_value(json!([
             { "id": 7, "created_at": 980, "thread_id": 7, "from": "agent-1", "to": "human",
               "kind": "needs_decision", "subject": "which rounding mode?", "preview": "",
-              "ack_required": true, "read": false }
+              "ack_required": true, "read": false },
+            { "id": 8, "created_at": 990, "thread_id": 8, "from": "agent-2", "to": "human",
+              "kind": "info", "subject": "tests pass", "preview": "",
+              "ack_required": false, "read": false }
         ]))
         .unwrap()
     }
@@ -978,6 +1099,24 @@ mod tests {
         let mut app = App::new("human");
         app.load(status(), inbox());
         app
+    }
+
+    #[test]
+    fn decisions_come_first_and_agents_have_diff_and_attach() {
+        let mut app = app();
+        // The older decision sorts above the newer info message.
+        assert_eq!(app.inbox.iter().map(|m| m.id).collect::<Vec<_>>(), [7, 8]);
+        assert!(screen(&app).contains("1 waiting on you"));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('d')),
+            Some(Action::Diff("agent-1".into()))
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('a')),
+            Some(Action::Attach("agent-1".into()))
+        );
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Some(Action::Ack(7)));
     }
 
     fn press(app: &mut App, code: KeyCode) -> Option<Action> {

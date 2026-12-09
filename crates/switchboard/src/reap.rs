@@ -49,10 +49,9 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
     let status: Status = client.get("status", Value::Null)?;
     let base = match &o.base {
         Some(b) => b.clone(),
-        None => match crate::config::Config::current()?.base {
-            Some(b) => b,
-            None => main_branch()?,
-        },
+        None => crate::config::Config::current()?
+            .base_branch()
+            .context("could not tell the base branch; pass --base")?,
     };
 
     let mut agents: Vec<&Agent> = Vec::new();
@@ -160,15 +159,6 @@ fn busy(status: &Status, a: &Agent) -> Option<String> {
         .map(|t| format!("#{}", t.id))
         .collect();
     (!held.is_empty()).then(|| format!("{} and still holds {}", a.status, held.join(", ")))
-}
-
-/// The branch checked out in the repository's main worktree.
-fn main_branch() -> Result<String> {
-    paths::git(
-        Some(&paths::main_checkout()?),
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .context("could not tell the base branch; pass --base")
 }
 
 fn branch_exists(branch: &str) -> bool {

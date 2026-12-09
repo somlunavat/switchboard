@@ -145,6 +145,50 @@ impl Store {
         Ok(())
     }
 
+    /// The human takes over `name`'s session in a terminal. The agent counts
+    /// as active with no process to watch, so stopping its headless run is
+    /// not taken for a crash, and mail is not resumed headlessly meanwhile.
+    /// Returns the headless process to stop, if one is running.
+    pub fn attach_agent(&mut self, name: &str) -> Result<Option<i64>> {
+        let a = self.agent(name)?;
+        if a.session_id.is_none() || a.worktree_path.is_none() {
+            return Err(Error::Invalid(format!(
+                "`{name}` has no session to attach to yet"
+            )));
+        }
+        if matches!(a.status, AgentStatus::Done | AgentStatus::Failed) {
+            return Err(Error::Invalid(format!(
+                "`{name}` is {}; nothing to attach to",
+                a.status
+            )));
+        }
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE agents SET status = 'active', pid = NULL WHERE name = ?1",
+            [name],
+        )?;
+        event(&tx, now, HUMAN, "agent.attached", json!({ "agent": name }))?;
+        tx.commit()?;
+        Ok(a.pid)
+    }
+
+    /// The human's terminal session on `name` ended: back to idle, so mail
+    /// resumes it headlessly again.
+    pub fn detach_agent(&mut self, name: &str) -> Result<()> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle' WHERE name = ?1 AND status = 'active' AND pid IS NULL",
+            [name],
+        )?;
+        if n > 0 {
+            event(&tx, now, HUMAN, "agent.detached", json!({ "agent": name }))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mark the agents ready to resume as active again, forgetting their old
     /// process so the watchdog does not mistake it for a crash.
     pub fn wake(&mut self, name: &str) -> Result<()> {

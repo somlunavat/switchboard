@@ -93,6 +93,57 @@ pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<Child> {
     )
 }
 
+/// A shell command that resumes `agent`'s session interactively, with its
+/// hooks, tools and permissions, and hands it back with `switchboard
+/// detach` when the human quits.
+pub fn attach_command(home: &Path, agent: &Agent) -> Result<String> {
+    if agent.harness != "claude-code" {
+        bail!("attach supports claude-code agents only");
+    }
+    let session = agent
+        .session_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("agent `{}` has no saved session", agent.name))?;
+    let saved = load(home, &agent.name);
+    let mut cmd = ClaudeCode.command(&Launch {
+        home,
+        agent,
+        prompt: "",
+        args: &saved.args,
+        permissions: &saved.permissions,
+        interactive: true,
+    })?;
+    cmd.args(["--resume", session]);
+    let mut line = String::new();
+    if let Some(dir) = cmd.get_current_dir() {
+        line.push_str(&format!(
+            "cd {} && ",
+            shell_quote(&dir.display().to_string())
+        ));
+    }
+    line.push_str("env");
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v {
+            line.push_str(&format!(
+                " {}={}",
+                k.to_string_lossy(),
+                shell_quote(&v.to_string_lossy())
+            ));
+        }
+    }
+    for part in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+        line.push(' ');
+        line.push_str(&shell_quote(&part.to_string_lossy()));
+    }
+    line.push_str(&format!(
+        "; SWITCHBOARD_HOME={} {} detach {}",
+        shell_quote(&home.display().to_string()),
+        shell_quote(&exe()?),
+        shell_quote(&agent.name)
+    ));
+    Ok(line)
+}
+
 /// Environment for an agent's harness process.
 pub fn agent_env(home: &Path, agent: &Agent, headless: bool) -> Vec<(String, String)> {
     let mut env_vars = vec![
