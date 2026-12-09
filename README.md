@@ -110,8 +110,9 @@ still waiting for an ack is kept, and so are all tasks.
 
 ## Dashboard
 
-`switchboard ui` is a live view of the same state in your terminal: agents,
-open tasks, your inbox, locks and recent events, refreshed every second.
+`switchboard ui` is a live view of the same state in your terminal: agents
+and what each is doing right now, open tasks, your inbox, locks and recent
+events, refreshed every second.
 
 ```
 tab / 1-4   switch pane            n   file a task
@@ -121,6 +122,10 @@ enter       agent, task or message r   reply to the selected message
 ```
 
 It reattaches if the daemon restarts, but never starts one on its own.
+
+Headless agents log Claude Code's `stream-json` events. `switchboard logs
+<agent>` turns them into a readable transcript of what the agent said, each
+tool call, and each run's turns and cost; `-f` follows it live.
 
 ## Agent tools (MCP)
 
