@@ -294,6 +294,18 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if matches!(
+        cli.cmd,
+        Cmd::Task(_)
+            | Cmd::Mail { .. }
+            | Cmd::Lock { .. }
+            | Cmd::Status
+            | Cmd::Clean { .. }
+            | Cmd::Doctor
+            | Cmd::Logs { .. }
+    ) {
+        default_sigpipe();
+    }
     // The plugin's server starts in every Claude Code session, git
     // repository or not; outside one it serves no tools rather than failing.
     if let Cmd::Mcp { plugin: true } = cli.cmd {
@@ -315,6 +327,22 @@ fn main() -> ExitCode {
             eprintln!("switchboard: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Rust ignores SIGPIPE, so printing into a closed pipe (`| head`,
+/// `| grep -q`) panics. Commands that only print get the default back and
+/// exit quietly like other Unix tools. The daemon, MCP server, hooks,
+/// dashboard, spawn, plan, land and attach keep ignoring it: they write to sockets and pipes
+/// whose readers may go away, and must handle that as an error.
+fn default_sigpipe() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    // SIGPIPE is 13 and SIG_DFL is 0 on Linux and macOS alike.
+    // SAFETY: called once at startup, before any thread is spawned.
+    unsafe {
+        signal(13, 0);
     }
 }
 
