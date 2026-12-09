@@ -268,19 +268,34 @@ pub struct Usage {
     pub tokens: Tokens,
     /// The latest usage-limit report in the log.
     pub limit: Option<Limit>,
+    /// The latest run ended with a successful result: its session finished
+    /// normally, so a process gone after it did not crash.
+    pub finished: bool,
 }
 
 impl Usage {
     fn add(&mut self, line: &str) {
         // Cheap test first: logs are mostly other events.
+        if line.contains("\"init\"")
+            && serde_json::from_str::<Value>(line)
+                .is_ok_and(|e| e["type"] == "system" && e["subtype"] == "init")
+        {
+            // A run starts.
+            self.finished = false;
+            return;
+        }
         if !line.contains("\"result\"") && !line.contains("\"rate_limit_event\"") {
             return;
         }
         for e in parse(line, None) {
             match e {
                 Entry::Result {
-                    cost_usd, tokens, ..
+                    ok,
+                    cost_usd,
+                    tokens,
+                    ..
                 } => {
+                    self.finished = ok;
                     self.usd += cost_usd;
                     self.tokens.add(tokens);
                     self.runs += 1;
@@ -472,6 +487,7 @@ setup: npm ci
             runs: 1,
             tokens: Tokens::default(),
             limit: None,
+            finished: true,
         };
         assert_eq!(usage(&log), one);
         let mut meter = Meter::default();
@@ -565,6 +581,27 @@ setup: npm ci
             ),
             ("512".into(), "32k".into(), "1.2M".into())
         );
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn a_run_finishes_with_a_successful_result() {
+        let log = std::env::temp_dir().join(format!("sb-finished-{}.log", std::process::id()));
+        let init = r#"{"type":"system","subtype":"init","session_id":"s"}"#;
+        let ok = r#"{"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.1}"#;
+        let bad = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0}"#;
+        let mut meter = Meter::default();
+        std::fs::write(&log, format!("{init}\n")).unwrap();
+        assert!(!meter.usage(&log).finished, "still running");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{ok}").unwrap();
+        assert!(meter.usage(&log).finished);
+        // A resumed run that dies before its result has not finished.
+        writeln!(f, "{init}").unwrap();
+        assert!(!meter.usage(&log).finished);
+        writeln!(f, "{bad}").unwrap();
+        assert!(!meter.usage(&log).finished, "an error is not a finish");
         let _ = std::fs::remove_file(&log);
     }
 }

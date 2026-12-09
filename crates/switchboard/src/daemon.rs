@@ -328,9 +328,12 @@ impl Shared {
         for a in &agents {
             match (a.status, a.pid) {
                 (AgentStatus::Active, Some(pid)) if !process_alive(pid) => {
-                    match self.limited_until(&a.name, now) {
-                        Some(until) => self.pause(&a.name, Some(pid), until),
-                        None => self.fail(&a.name, pid),
+                    if let Some(until) = self.limited_until(&a.name, now) {
+                        self.pause(&a.name, Some(pid), until);
+                    } else if self.finished(&a.name) {
+                        self.end(&a.name, pid);
+                    } else {
+                        self.fail(&a.name, pid);
                     }
                 }
                 // Stopped by the limit mid-turn, with its session ended
@@ -344,6 +347,23 @@ impl Shared {
             }
         }
         self.resume_paused(&agents, now);
+    }
+
+    /// Whether `agent`'s latest run ended with a successful result.
+    fn finished(&self, agent: &str) -> bool {
+        self.meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&harness::log_path(&self.home, agent))
+            .finished
+    }
+
+    fn end(&self, name: &str, pid: i64) {
+        match self.lock().end_agent(name, pid) {
+            Ok(true) => eprintln!("switchboard: {name}'s session ended; now idle"),
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: watchdog could not idle {name}: {e}"),
+        }
     }
 
     fn fail(self: &Arc<Self>, name: &str, pid: i64) {
