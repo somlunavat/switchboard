@@ -110,25 +110,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MailCmd>,
     },
-    /// Take, release and list leases (default: list).
-    Lease {
+    /// Take, release and list locks on files and ports (default: list).
+    #[command(alias = "lease")]
+    Lock {
         #[command(subcommand)]
-        cmd: Option<LeaseCmd>,
+        cmd: Option<LockCmd>,
     },
-    /// Agents, open tasks, leases and recent events.
+    /// Agents, open tasks, locks and recent events.
     Status,
     /// Clean up finished agents whose work is merged: remove the worktree
     /// and branch, archive the log, and drop them from status.
-    Reap {
+    #[command(alias = "reap")]
+    Clean {
         /// Only these agents (default: every agent not active or mid-task).
         agents: Vec<String>,
         /// Branch the work must be merged into (default: the main worktree's).
         #[arg(long)]
         base: Option<String>,
-        /// Reap unmerged or dirty agents too. Unmerged branches are kept.
+        /// Clean up unmerged or dirty agents too. Unmerged branches are kept.
         #[arg(long)]
         force: bool,
-        /// Show what would be reaped without changing anything.
+        /// Show what would be cleaned up without changing anything.
         #[arg(long, short = 'n')]
         dry_run: bool,
     },
@@ -194,10 +196,10 @@ enum MailCmd {
 }
 
 #[derive(Subcommand)]
-enum LeaseCmd {
-    /// Active leases.
+enum LockCmd {
+    /// Locks held now.
     List,
-    /// Take or renew a lease (path:<glob> or port:<n>).
+    /// Take or renew a lock on path:<glob> or port:<n>.
     Take {
         resource: String,
         #[arg(long)]
@@ -205,7 +207,7 @@ enum LeaseCmd {
         #[arg(long, default_value_t = 1800)]
         ttl: i64,
     },
-    /// Release one lease, or all of yours.
+    /// Release one lock, or all of yours.
     Release { resource: Option<String> },
 }
 
@@ -333,11 +335,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Lease { cmd } => {
+        Cmd::Lock { cmd } => {
             let mut c = connect()?;
-            match cmd.unwrap_or(LeaseCmd::List) {
-                LeaseCmd::List => cli::print_leases(&c.get::<Vec<_>>("lease_list", Value::Null)?),
-                LeaseCmd::Take {
+            match cmd.unwrap_or(LockCmd::List) {
+                LockCmd::List => cli::print_leases(&c.get::<Vec<_>>("lease_list", Value::Null)?),
+                LockCmd::Take {
                     resource,
                     shared,
                     ttl,
@@ -348,14 +350,14 @@ fn run(cli: Cli) -> Result<()> {
                     )?;
                     cli::print_leases(&[l]);
                 }
-                LeaseCmd::Release { resource } => {
+                LockCmd::Release { resource } => {
                     let r = c.call("release", json!({ "resource": resource }))?;
                     println!("released {}", r["released"]);
                 }
             }
             Ok(())
         }
-        Cmd::Reap {
+        Cmd::Clean {
             agents,
             base,
             force,

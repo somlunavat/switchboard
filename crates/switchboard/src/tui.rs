@@ -484,7 +484,7 @@ impl App {
         for t in tasks {
             lines.push(Line::from(format!("  #{} {} {}", t.id, t.status, t.title)));
         }
-        lines.push(Line::from("leases").bold());
+        lines.push(Line::from("locks").bold());
         let leases: Vec<_> = self.leases.iter().filter(|l| l.holder == a.name).collect();
         if leases.is_empty() {
             lines.push(Line::from("  none").dim());
@@ -570,7 +570,7 @@ impl App {
         let mut spans = vec![
             Span::styled(" switchboard ", Style::new().bold().reversed()),
             Span::raw(format!(
-                "  {} agents ({active} active) · {} open tasks · {} mail · {} leases",
+                "  {} agents ({active} active) · {} open tasks · {} mail · {} locks",
                 self.agents.len(),
                 self.tasks.len(),
                 self.inbox.len(),
@@ -760,7 +760,7 @@ impl App {
             f,
             area,
             Pane::Leases,
-            "leases".into(),
+            "locks".into(),
             &[
                 ("resource", Constraint::Fill(1)),
                 ("holder", Constraint::Length(12)),

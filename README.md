@@ -1,7 +1,7 @@
 # switchboard
 
 A headless coordination layer for parallel coding agents. One binary, one
-SQLite file, one MCP server. Agents message each other, take leases on files
+SQLite file, one MCP server. Agents message each other, lock files
 and ports, and each get their own git worktree, so you don't have to check on
 them by hand. Agents open pull requests; they never merge.
 
@@ -59,7 +59,7 @@ switchboard task add "Expose cache stats on /metrics" --depends-on 1
 switchboard spawn 1
 switchboard spawn "Fix the flaky login test"
 
-switchboard status          # agents, tasks, leases, recent events
+switchboard status          # agents, tasks, locks, recent events
 switchboard mail            # your inbox: questions, blockers, "done" reports
 switchboard mail reply 3 -m "Use WAL mode"
 ```
@@ -91,17 +91,17 @@ or `SWITCHBOARD_NTFY_URL` for your own server, before the daemon starts.
 ## Cleaning up
 
 ```sh
-switchboard reap --dry-run   # what would go
-switchboard reap             # every finished agent whose work is merged
+switchboard clean --dry-run  # what would go
+switchboard clean            # every finished agent whose work is merged
 ```
 
-An agent is finished when it is not active and holds no claimed task. `reap`
+An agent is finished when it is not active and holds no claimed task. `clean`
 removes its worktree and branch, archives its log under
 `.git/switchboard/logs/archive/`, and drops it from `status`. An agent counts as merged when its
 branch is an ancestor of the base branch, or when its pull request was merged,
 which covers squash merges. Agents with unmerged commits or uncommitted changes are
 kept, with the reason. Untracked caches such as `__pycache__` and
-`node_modules` don't count as changes. `--force` reaps them anyway, but an
+`node_modules` don't count as changes. `--force` cleans them up anyway, but an
 unmerged branch is always kept.
 
 Once a day, starting when the daemon starts, switchboard deletes events and mail older than
@@ -111,7 +111,7 @@ still waiting for an ack is kept, and so are all tasks.
 ## Dashboard
 
 `switchboard ui` is a live view of the same state in your terminal: agents,
-open tasks, your inbox, leases and recent events, refreshed every second.
+open tasks, your inbox, locks and recent events, refreshed every second.
 
 ```
 tab / 1-4   switch pane            n   file a task
@@ -145,12 +145,16 @@ It reattaches if the daemon restarts, but never starts one on its own.
 `SWITCHBOARD_AGENT=<name>` set. Without hooks, they poll `inbox` themselves and
 leases are advisory.
 
+Agents' tools call them leases; the human CLI calls them locks.
+`switchboard lease` and `switchboard reap` still work as aliases for `lock` and
+`clean`.
+
 ## Claude Code hooks
 
-- **SessionStart** injects the agent's identity, branch, task, leases and unread mail.
+- **SessionStart** injects the agent's identity, branch, task, locks and unread mail.
 - **PostToolUse** adds a one-line notice when new mail arrives. It also renews
-  the agent's leases once less than half their length remains. An agent that
-  goes idle, finishes or fails stops renewing, so its leases expire.
+  the agent's locks once less than half their length remains. An agent that
+  goes idle, finishes or fails stops renewing, so its locks expire.
 - **PreToolUse** denies edits under a path another agent holds exclusively and names the holder.
 - **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
 
@@ -160,7 +164,7 @@ Hooks never block the human.
 
 switchboard records the process of every harness it starts. If that process
 exits while the agent is `active`, for example after a crash or a kill, the
-daemon marks the agent `failed`. It then releases the agent's leases, reopens
+daemon marks the agent `failed`. It then releases the agent's locks, reopens
 its tasks and sends you a `failed` message, which reaches ntfy too. It checks
 every 15 seconds (`SWITCHBOARD_WATCHDOG_SECS`). Agents switchboard didn't
 start, such as MCP-only harnesses, are never failed this way.
