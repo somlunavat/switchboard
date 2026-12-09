@@ -430,11 +430,10 @@ impl Shared {
         }
     }
 
-    /// The usage limit is in force: some agent is paused until later.
-    fn limit_in_force(agents: &[Agent], now: i64) -> bool {
-        agents
-            .iter()
-            .any(|a| a.paused_until.is_some_and(|t| t > now))
+    /// Some agent is paused for the usage limit. Until all have resumed,
+    /// nothing new starts: they hold claimed tasks and go first.
+    fn limit_in_force(agents: &[Agent]) -> bool {
+        agents.iter().any(|a| a.paused_until.is_some())
     }
 
     /// Start agents on queued tasks that are ready, keeping at most
@@ -449,8 +448,8 @@ impl Shared {
             let Ok(agents) = store.agents() else {
                 return;
             };
-            // Out of usage: anything started now would stop at once.
-            if Self::limit_in_force(&agents, unix_now()) {
+            // Out of usage, or paused agents still to resume first.
+            if Self::limit_in_force(&agents) {
                 return;
             }
             let working = agents

@@ -1571,8 +1571,14 @@ echo '{{}}' | {BIN} hook stop >/dev/null
     wait_for("the resume", &|| {
         std::fs::read_to_string(&runs).unwrap().contains("resumed")
     });
-    let resumed = std::fs::read_to_string(&runs).unwrap();
-    assert!(resumed.contains("usage limit has reset"), "{resumed}");
+    // agent-1 resumes before the queued task gets an agent.
+    let runs_now = std::fs::read_to_string(&runs).unwrap();
+    let resumed = runs_now.split("resumed").nth(1).unwrap();
+    assert!(
+        resumed.contains("\"SWITCHBOARD_AGENT\":\"agent-1\"")
+            && resumed.contains("usage limit has reset"),
+        "{runs_now}"
+    );
     wait_for("the queue", &|| run(&["status"]).contains("agent-2"));
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
