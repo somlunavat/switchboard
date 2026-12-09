@@ -105,6 +105,21 @@ impl Config {
         Self::load(&crate::paths::main_checkout()?)
     }
 
+    /// The branch work starts from and lands on: `base`, else the branch
+    /// checked out in the main worktree.
+    pub fn base_branch(&self) -> Result<String> {
+        if let Some(b) = &self.base {
+            return Ok(b.clone());
+        }
+        let main = crate::paths::main_checkout()?;
+        let b = crate::paths::git(Some(&main), &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        anyhow::ensure!(
+            b != "HEAD",
+            "the main worktree has no branch checked out; set `base`"
+        );
+        Ok(b)
+    }
+
     /// Whether `path` (relative to the repository root) is on the shared
     /// list, and so never locked automatically.
     pub fn is_shared(&self, path: &str) -> bool {

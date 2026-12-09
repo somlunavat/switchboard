@@ -689,3 +689,48 @@ fn first_edit_locks_the_file() {
         "path:src/parser.rs"
     );
 }
+
+#[test]
+fn attach_and_detach() {
+    let mut db = Db::new("attach");
+    // An agent with no session yet cannot be attached to.
+    db.ok("a1", "set_status", json!({"status": "active"}));
+    assert!(
+        db.err("human", "agent_attach", json!({"name": "a1"}))
+            .contains("no session")
+    );
+
+    let task = db.ok("human", "file_task", json!({"title": "t"}))["id"].clone();
+    db.ok(
+        "human",
+        "spawn_prepare",
+        json!({"name": "a2", "harness": "claude-code", "task_id": task, "worktree_root": "/w"}),
+    );
+    db.ok("human", "agent_pid", json!({"name": "a2", "pid": 4242}));
+    db.ok("a2", "session_context", json!({"session_id": "sess-2"}));
+    // Attaching hands back the headless process to stop, and leaves the
+    // agent active with no process, so the watchdog leaves it alone.
+    assert_eq!(
+        db.ok("human", "agent_attach", json!({"name": "a2"})),
+        json!(4242)
+    );
+    let a2 = db.ok("human", "agent_show", json!({"name": "a2"}));
+    assert_eq!(
+        (a2["status"].as_str(), a2["pid"].as_i64()),
+        (Some("active"), None)
+    );
+    // Detaching makes it idle again, so mail resumes it headlessly.
+    db.ok("human", "agent_detach", json!({"name": "a2"}));
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a2"}))["status"],
+        "idle"
+    );
+    // A detach after mail already resumed it (it has a process) changes nothing.
+    db.ok("human", "agent_pid", json!({"name": "a2", "pid": 7}));
+    db.ok("a2", "session_context", json!({"session_id": "sess-2"}));
+    db.ok("human", "agent_detach", json!({"name": "a2"}));
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a2"}))["status"],
+        "active"
+    );
+}

@@ -101,6 +101,11 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
             Ok(Value::Null)
         }
         "agent_show" => to(store.agent(&args::<NameArgs>(a)?.name)?),
+        "agent_attach" => to(store.attach_agent(&args::<NameArgs>(a)?.name)?),
+        "agent_detach" => {
+            store.detach_agent(&args::<NameArgs>(a)?.name)?;
+            Ok(Value::Null)
+        }
         "agent_reap" => {
             store.reap_agent(&args::<NameArgs>(a)?.name)?;
             Ok(Value::Null)
