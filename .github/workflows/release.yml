@@ -3,6 +3,9 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Changes to this pipeline build and smoke-test without publishing.
+  pull_request:
+    paths: [".github/workflows/release.yml", ".github/scripts/smoke.sh"]
 
 permissions:
   contents: write
@@ -23,9 +26,40 @@ jobs:
           file "$bin" | grep -q "statically linked"
           tar -czf switchboard-x86_64-linux-musl.tar.gz -C "$(dirname "$bin")" switchboard
           sha256sum switchboard-x86_64-linux-musl.tar.gz > switchboard-x86_64-linux-musl.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: switchboard-x86_64-linux-musl.tar.gz*
+
+  # The README demo from the packaged binary on a bare Debian: no Rust, no
+  # Claude, only git.
+  smoke:
+    needs: musl
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+      - run: sha256sum -c switchboard-x86_64-linux-musl.tar.gz.sha256
+      - run: tar -xzf switchboard-x86_64-linux-musl.tar.gz -C /usr/local/bin
+      - run: sh .github/scripts/smoke.sh
+
+  publish:
+    needs: smoke
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
             switchboard-x86_64-linux-musl.tar.gz switchboard-x86_64-linux-musl.tar.gz.sha256
