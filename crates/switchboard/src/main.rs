@@ -206,12 +206,34 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if matches!(
+        cli.cmd,
+        Cmd::Task(_) | Cmd::Mail { .. } | Cmd::Lease { .. } | Cmd::Status | Cmd::Reap { .. }
+    ) {
+        default_sigpipe();
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("switchboard: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Rust ignores SIGPIPE, so printing into a closed pipe (`| head`,
+/// `| grep -q`) panics. Commands that only print get the default back and
+/// exit quietly like other Unix tools. The daemon, MCP server, hooks,
+/// dashboard and spawn keep ignoring it: they write to sockets and pipes
+/// whose readers may go away, and must handle that as an error.
+fn default_sigpipe() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    // SIGPIPE is 13 and SIG_DFL is 0 on Linux and macOS alike.
+    // SAFETY: called once at startup, before any thread is spawned.
+    unsafe {
+        signal(13, 0);
     }
 }
 

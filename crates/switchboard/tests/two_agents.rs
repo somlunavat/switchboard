@@ -587,3 +587,26 @@ fn agent_payloads_stay_within_budget() {
         start.len()
     );
 }
+
+#[test]
+fn printing_into_a_closed_pipe_exits_quietly() {
+    let env = Env::new("sigpipe");
+    env.cli(&["task", "add", "something"]);
+    // A pipe whose reader is already gone, like `switchboard status | true`.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = env
+        .cmd(None)
+        .arg("status")
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&out.status),
+        Some(13),
+        "killed by SIGPIPE, like other Unix tools"
+    );
+}
