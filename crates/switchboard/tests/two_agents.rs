@@ -788,3 +788,79 @@ fn plugin_joins_only_initialized_repos_once() {
     assert_eq!(hook(&repo, &[]), "");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn daemon_reports_conflicts_once() {
+    let env = Env::new("conflicts");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let fake = base.join("claude");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_CONFLICT_SECS", "1")
+            // The stand-in exits at once; keep its agents active.
+            .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["spawn", "rename a"]);
+    run(&["spawn", "rename a differently"]);
+    for (n, body) in [("agent-1", "fn b() {}\n"), ("agent-2", "fn c() {}\n")] {
+        let wt = worktrees.join(n);
+        std::fs::write(wt.join("lib.rs"), body).unwrap();
+        git(&wt, &["commit", "-qam", "rename"]);
+    }
+    // Listing the inbox marks it read, so a repeat report would show as new mail.
+    let mut inbox = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while inbox.is_empty() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        inbox = run(&["mail"]).replace("inbox empty", "").trim().to_owned();
+    }
+    assert!(
+        inbox.contains("agent-1 and agent-2 will conflict"),
+        "{inbox}"
+    );
+    assert!(inbox.contains("`lib.rs`"), "{inbox}");
+    // Later scans find the same conflict and stay quiet.
+    thread::sleep(Duration::from_millis(2500));
+    assert!(run(&["mail"]).contains("inbox empty"));
+    let r = env.mcp("agent-2", &[("inbox", json!({}))]);
+    assert!(
+        r[0].1.to_string().contains("overlaps with agent-1"),
+        "{}",
+        r[0].1
+    );
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

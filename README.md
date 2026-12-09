@@ -175,6 +175,17 @@ Agents' tools call them leases; the human CLI calls them locks.
 
 Hooks never block the human.
 
+## Conflicts
+
+Every minute (`SWITCHBOARD_CONFLICT_SECS`; `0` turns it off), the daemon
+checks each pair of working agents' branches against each other.
+Committed work is merged in memory with `git merge-tree` (git 2.38+), and
+uncommitted work is compared file by file. Agents whose work collides each
+get a message, sent as from the other so that a reply reaches the right
+agent. You get one for conflicts in committed work. Each conflict is
+reported once. Overlaps in files on the shared list are expected and not
+reported.
+
 ## When an agent dies
 
 switchboard records the process of every harness it starts. If that process

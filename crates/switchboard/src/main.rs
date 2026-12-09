@@ -4,6 +4,7 @@
 mod cli;
 mod client;
 mod config;
+mod conflicts;
 mod daemon;
 mod deps;
 mod doctor;
