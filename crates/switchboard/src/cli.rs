@@ -11,7 +11,7 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn ago(now: i64, ts: i64) -> String {
+pub fn ago(now: i64, ts: i64) -> String {
     let s = (now - ts).max(0);
     match s {
         0..60 => format!("{s}s ago"),

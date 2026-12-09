@@ -10,6 +10,7 @@ mod mcp;
 mod notify;
 mod paths;
 mod spawn;
+mod tui;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -74,6 +75,11 @@ enum Cmd {
         /// Run attached to this terminal instead of headless in the background.
         #[arg(long, short)]
         interactive: bool,
+        /// What the agent may do without asking: auto (edit, git, the
+        /// project's test tools, gh when PRs are possible), none, edit,
+        /// git, gh, test. Comma-separated.
+        #[arg(long, value_delimiter = ',', default_value = "auto")]
+        allow: Vec<String>,
         /// Extra arguments for the harness, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -93,6 +99,9 @@ enum Cmd {
     },
     /// Agents, open tasks, leases and recent events.
     Status,
+    /// Live terminal dashboard: watch agents, read and answer mail, file and
+    /// spawn tasks.
+    Ui,
 }
 
 #[derive(Subcommand)]
@@ -213,6 +222,7 @@ fn run(cli: Cli) -> Result<()> {
             base,
             harness,
             interactive,
+            allow,
             args,
         } => spawn::run(
             &home,
@@ -222,6 +232,7 @@ fn run(cli: Cli) -> Result<()> {
                 base,
                 harness,
                 interactive,
+                allow,
                 args,
             },
         ),
@@ -306,6 +317,12 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        Cmd::Ui => {
+            if !std::io::stdout().is_terminal() {
+                anyhow::bail!("switchboard ui needs a terminal; use switchboard status instead");
+            }
+            tui::run(&home, &me)
         }
         Cmd::Status => {
             cli::print_status(&connect()?.get("status", Value::Null)?);

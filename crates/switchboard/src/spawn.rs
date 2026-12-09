@@ -2,14 +2,14 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 use switchboard_core::HUMAN;
 use switchboard_core::model::{Agent, Task};
 
 use crate::client::Client;
-use crate::harness::{self, Launch};
+use crate::harness::{self, Launch, Permissions, Saved};
 use crate::paths;
 
 pub struct Options {
@@ -18,7 +18,103 @@ pub struct Options {
     pub base: String,
     pub harness: String,
     pub interactive: bool,
+    /// Permission presets: auto, none, edit, git, gh, test.
+    pub allow: Vec<String>,
     pub args: Vec<String>,
+}
+
+/// How an agent can deliver its work, decided from the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    /// A remote and an authenticated gh: push and open a pull request.
+    PullRequest,
+    /// A remote but no gh: push the branch; the human opens the PR.
+    Push,
+    /// No remote: commit on the branch and report the commit.
+    Local,
+}
+
+impl Publish {
+    fn detect() -> Self {
+        let has_remote = paths::git(None, &["remote"]).is_ok_and(|r| !r.is_empty());
+        if !has_remote {
+            return Self::Local;
+        }
+        // `gh auth token` is a local check: no network round trip.
+        let gh_ready = std::process::Command::new("gh")
+            .args(["auth", "token"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if gh_ready {
+            Self::PullRequest
+        } else {
+            Self::Push
+        }
+    }
+}
+
+/// Expand `--allow` presets for a worktree. `auto` means edit, git, the
+/// project's test tools, and gh when pull requests are possible.
+fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Permissions> {
+    let mut p = Permissions::default();
+    let mut add = |c: &str| {
+        if !p.commands.iter().any(|x| x == c) {
+            p.commands.push(c.to_owned());
+        }
+    };
+    let mut edit = false;
+    for preset in allow {
+        match preset.as_str() {
+            "none" => {}
+            "edit" => edit = true,
+            "git" => add("git"),
+            "gh" => add("gh"),
+            "test" => test_tools(worktree).iter().for_each(|c| add(c)),
+            "auto" => {
+                edit = true;
+                add("git");
+                test_tools(worktree).iter().for_each(|c| add(c));
+                if publish == Publish::PullRequest {
+                    add("gh");
+                }
+            }
+            other => {
+                bail!("unknown --allow preset `{other}`; use auto, none, edit, git, gh or test")
+            }
+        }
+    }
+    p.edit = edit;
+    Ok(p)
+}
+
+/// Build and test commands for the project in `dir`, from its manifests.
+fn test_tools(dir: &Path) -> Vec<&'static str> {
+    let has = |f: &str| dir.join(f).exists();
+    let mut tools = Vec::new();
+    if has("Cargo.toml") {
+        tools.push("cargo");
+    }
+    if has("package.json") {
+        tools.extend(["npm", "npx", "pnpm", "yarn", "node"]);
+    }
+    let python = ["pyproject.toml", "setup.py", "requirements.txt"]
+        .iter()
+        .any(|f| has(f))
+        || std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "py"))
+        });
+    if python {
+        tools.extend(["python3", "python", "pytest", "uv"]);
+    }
+    if has("go.mod") {
+        tools.push("go");
+    }
+    if has("Makefile") {
+        tools.push("make");
+    }
+    tools
 }
 
 #[derive(Deserialize)]
@@ -75,23 +171,35 @@ fn start(
     paths::git(None, &["worktree", "add", "-b", branch, wt, &o.base])
         .with_context(|| format!("could not create worktree {wt}"))?;
     harness.install_hooks(Path::new(wt))?;
-    harness::save_args(home, &agent.name, &o.args)?;
+    let publish = Publish::detect();
+    let saved = Saved {
+        args: o.args.clone(),
+        permissions: permissions(&o.allow, Path::new(wt), publish)?,
+    };
+    harness::save(home, &agent.name, &saved)?;
 
-    let prompt = prompt(agent, task, branch);
+    let prompt = prompt(agent, task, branch, publish);
     let launch = Launch {
         home,
         agent,
         prompt: &prompt,
-        args: &o.args,
+        args: &saved.args,
+        permissions: &saved.permissions,
         interactive: o.interactive,
     };
     if !o.interactive {
         println!(
-            "spawned {} on task #{} \"{}\"\n  branch:   {branch}\n  worktree: {wt}\n  log:      {}",
+            "spawned {} on task #{} \"{}\"\n  branch:   {branch}\n  worktree: {wt}\n  log:      {}\n  allowed:  {}\n  delivers: {}",
             agent.name,
             task.id,
             task.title,
-            harness::log_path(home, &agent.name).display()
+            harness::log_path(home, &agent.name).display(),
+            describe(&saved.permissions),
+            match publish {
+                Publish::PullRequest => "pull request",
+                Publish::Push => "pushed branch (no gh, so you open the PR)",
+                Publish::Local => "local commits (no git remote)",
+            }
         );
     }
     // The watchdog fails agents whose process dies. An interactive launch
@@ -108,7 +216,20 @@ fn start(
     Ok(())
 }
 
-fn prompt(agent: &Agent, task: &Task, branch: &str) -> String {
+fn describe(p: &Permissions) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if p.edit {
+        parts.push("edits".into());
+    }
+    parts.extend(p.commands.iter().cloned());
+    if parts.is_empty() {
+        "nothing beyond switchboard tools".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn prompt(agent: &Agent, task: &Task, branch: &str, publish: Publish) -> String {
     let mut p = format!(
         "You are {}, one of several coding agents working in parallel. \
          Your task is #{}: {}\n",
@@ -120,9 +241,79 @@ fn prompt(agent: &Agent, task: &Task, branch: &str) -> String {
     p.push_str(&format!(
         "\nYou work in your own git worktree on branch `{branch}`. Coordinate through the \
          switchboard MCP tools: lease paths before editing shared areas, message other agents \
-         or `human` when you need something, and file_task for work you discover. When you \
-         finish, push your branch, open a pull request (never merge it), then call `done` \
-         with a short summary and the PR link in refs."
+         or `human` when you need something, and file_task for work you discover.\n\n"
     ));
+    p.push_str(match publish {
+        Publish::PullRequest => {
+            "When you finish, commit, push your branch and open a pull request with `gh pr \
+             create` (never merge it), then call `done` with a short summary and the PR URL \
+             in refs."
+        }
+        Publish::Push => {
+            "When you finish, commit and push your branch (`gh` is not available, so do not \
+             open a pull request; the human will), then call `done` with a short summary and \
+             the branch name in refs."
+        }
+        Publish::Local => {
+            "This repository has no git remote, so do not push or open a pull request, and \
+             do not report that as a blocker. When you finish, commit on your branch and call \
+             `done` with a short summary and the commit sha in refs."
+        }
+    });
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_with(files: &[&str]) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "sb-spawn-{}-{}",
+            std::process::id(),
+            files.join("-")
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in files {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn auto_permissions_follow_the_repo() {
+        let d = dir_with(&["Cargo.toml", "calc.py"]);
+        let p = permissions(&["auto".into()], &d, Publish::PullRequest).unwrap();
+        assert!(p.edit);
+        assert_eq!(
+            p.commands,
+            ["git", "cargo", "python3", "python", "pytest", "uv", "gh"]
+        );
+        let local = permissions(&["auto".into()], &d, Publish::Local).unwrap();
+        assert!(!local.commands.contains(&"gh".to_owned()));
+        assert_eq!(
+            permissions(&["none".into()], &d, Publish::Local).unwrap(),
+            Permissions::default()
+        );
+        assert!(permissions(&["root".into()], &d, Publish::Local).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn prompt_matches_how_work_is_delivered() {
+        let agent: Agent =
+            serde_json::from_value(json!({"id": 1, "created_at": 0, "name": "agent-1",
+            "harness": "claude-code", "status": "active", "last_seen_at": 0}))
+            .unwrap();
+        let task: Task = serde_json::from_value(json!({"id": 3, "created_at": 0, "updated_at": 0,
+            "title": "t", "status": "claimed", "filed_by": "human"}))
+        .unwrap();
+        let p = |m| prompt(&agent, &task, "switchboard/agent-1", m);
+        assert!(p(Publish::PullRequest).contains("`gh pr create`"));
+        assert!(
+            p(Publish::Local).contains("no git remote") && p(Publish::Local).contains("commit sha")
+        );
+        assert!(p(Publish::Push).contains("the human will"));
+    }
 }

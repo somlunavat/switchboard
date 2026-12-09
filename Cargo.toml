@@ -12,6 +12,7 @@ repository = "https://github.com/somlunavat/switchboard"
 [workspace.dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "env"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

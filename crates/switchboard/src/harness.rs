@@ -8,10 +8,38 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchboard_core::model::Agent;
 
 use crate::paths;
+
+/// What an agent may do without asking, in harness-neutral terms. Each
+/// adapter maps it onto its own permission flags.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    /// Edit files in its worktree.
+    pub edit: bool,
+    /// Commands it may run with any arguments (git, cargo, ...).
+    pub commands: Vec<String>,
+}
+
+/// Commands no agent may run, whatever it is allowed: agents open pull
+/// requests, they never merge or rewrite shared history.
+pub const DENIED: &[&str] = &[
+    "gh pr merge",
+    "git push --force",
+    "git push -f",
+    "git push --force-with-lease",
+];
+
+/// How an agent was launched, saved so a resume launches it the same way.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Saved {
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub permissions: Permissions,
+}
 
 /// How to run an agent session.
 pub struct Launch<'a> {
@@ -20,6 +48,7 @@ pub struct Launch<'a> {
     pub prompt: &'a str,
     /// Extra harness arguments, kept across resumes.
     pub args: &'a [String],
+    pub permissions: &'a Permissions,
     /// Run attached to this terminal instead of headless in the background.
     pub interactive: bool,
 }
@@ -50,13 +79,14 @@ pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<Child> {
         .session_id
         .as_deref()
         .ok_or_else(|| anyhow!("agent `{}` has no saved session", agent.name))?;
-    let args = load_args(home, &agent.name);
+    let saved = load(home, &agent.name);
     get(&agent.harness)?.resume(
         &Launch {
             home,
             agent,
             prompt,
-            args: &args,
+            args: &saved.args,
+            permissions: &saved.permissions,
             interactive: false,
         },
         session,
@@ -91,17 +121,25 @@ fn args_file(home: &Path, agent: &str) -> PathBuf {
     home.join("agents").join(format!("{agent}.json"))
 }
 
-pub fn save_args(home: &Path, agent: &str, args: &[String]) -> Result<()> {
+pub fn save(home: &Path, agent: &str, saved: &Saved) -> Result<()> {
     let path = args_file(home, agent);
     fs::create_dir_all(path.parent().expect("has parent"))?;
-    fs::write(path, serde_json::to_vec(args)?)?;
+    fs::write(path, serde_json::to_vec(saved)?)?;
     Ok(())
 }
 
-fn load_args(home: &Path, agent: &str) -> Vec<String> {
-    fs::read(args_file(home, agent))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+fn load(home: &Path, agent: &str) -> Saved {
+    let Ok(bytes) = fs::read(args_file(home, agent)) else {
+        return Saved::default();
+    };
+    serde_json::from_slice(&bytes)
+        // Before permissions were saved, the file held only the args.
+        .or_else(|_| {
+            serde_json::from_slice(&bytes).map(|args| Saved {
+                args,
+                ..Default::default()
+            })
+        })
         .unwrap_or_default()
 }
 
@@ -165,7 +203,7 @@ impl ClaudeCode {
         cmd.current_dir(wt)
             .envs(env_vars)
             .args(["--mcp-config", &mcp.to_string()])
-            .args(["--allowedTools", "mcp__switchboard"])
+            .args(claude_permissions(l.permissions, l.args))
             .args(l.args);
         Ok(cmd)
     }
@@ -233,6 +271,20 @@ impl Harness for ClaudeCode {
     }
 }
 
+/// Claude Code flags for `p`: one `--allowedTools` list (the switchboard
+/// tools plus each command), the deny list, and acceptEdits unless the
+/// caller chose a permission mode.
+fn claude_permissions(p: &Permissions, extra: &[String]) -> Vec<String> {
+    let mut out = vec!["--allowedTools".to_owned(), "mcp__switchboard".to_owned()];
+    out.extend(p.commands.iter().map(|c| format!("Bash({c} *)")));
+    out.push("--disallowedTools".to_owned());
+    out.extend(DENIED.iter().map(|c| format!("Bash({c}*)")));
+    if p.edit && !extra.iter().any(|a| a.starts_with("--permission-mode")) {
+        out.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
+    }
+    out
+}
+
 fn is_switchboard_entry(entry: &Value) -> bool {
     entry["hooks"].as_array().is_some_and(|hs| {
         hs.iter().any(|h| {
@@ -273,4 +325,52 @@ fn exclude_from_git(dir: &Path, pattern: &str) {
     };
     let _ = fs::create_dir_all(file.parent().expect("has parent"));
     let _ = fs::write(&file, format!("{current}{sep}{pattern}\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_flags_from_permissions() {
+        let p = Permissions {
+            edit: true,
+            commands: vec!["git".into(), "cargo".into()],
+        };
+        let flags = claude_permissions(&p, &[]);
+        let allowed = &flags[..flags.iter().position(|f| f == "--disallowedTools").unwrap()];
+        assert_eq!(
+            allowed,
+            [
+                "--allowedTools",
+                "mcp__switchboard",
+                "Bash(git *)",
+                "Bash(cargo *)"
+            ]
+        );
+        assert!(flags.contains(&"Bash(gh pr merge*)".to_owned()));
+        assert!(flags.ends_with(&["--permission-mode".into(), "acceptEdits".into()]));
+
+        // The caller's own permission mode wins.
+        let own = ["--permission-mode".to_owned(), "plan".to_owned()];
+        assert!(!claude_permissions(&p, &own).contains(&"acceptEdits".to_owned()));
+    }
+
+    #[test]
+    fn loads_saved_launches_old_and_new() {
+        let home = std::env::temp_dir().join(format!("sb-saved-{}", std::process::id()));
+        fs::create_dir_all(home.join("agents")).unwrap();
+        fs::write(home.join("agents/old.json"), r#"["--model","x"]"#).unwrap();
+        assert_eq!(load(&home, "old").args, ["--model", "x"]);
+        let saved = Saved {
+            args: vec![],
+            permissions: Permissions {
+                edit: true,
+                commands: vec!["git".into()],
+            },
+        };
+        save(&home, "new", &saved).unwrap();
+        assert_eq!(load(&home, "new").permissions, saved.permissions);
+        let _ = fs::remove_dir_all(home);
+    }
 }
