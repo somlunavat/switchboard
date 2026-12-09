@@ -75,3 +75,12 @@ leases are advisory.
 - **Stop** waits for mail (up to `SWITCHBOARD_STOP_WAIT`, 540s by default) and hands it to the agent. If none arrives, the session ends and switchboard resumes it when mail does.
 
 Hooks never block the human.
+
+## When an agent dies
+
+switchboard records the process of every harness it starts. If that process
+exits while the agent is `active`, for example after a crash or a kill, the
+daemon marks the agent `failed`. It then releases the agent's leases, reopens
+its tasks and sends you a `failed` message, which reaches ntfy too. It checks
+every 15 seconds (`SWITCHBOARD_WATCHDOG_SECS`). Agents switchboard didn't
+start, such as MCP-only harnesses, are never failed this way.

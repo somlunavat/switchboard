@@ -114,6 +114,9 @@ pub struct Agent {
     pub session_id: Option<String>,
     pub status: AgentStatus,
     pub last_seen_at: i64,
+    /// The harness process switchboard started for this agent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +300,13 @@ pub struct SpawnArgs {
 #[serde(deny_unknown_fields)]
 pub struct NameArgs {
     pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPidArgs {
+    pub name: String,
+    pub pid: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

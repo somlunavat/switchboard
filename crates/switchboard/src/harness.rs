@@ -5,7 +5,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -26,10 +26,11 @@ pub struct Launch<'a> {
 
 pub trait Harness {
     fn name(&self) -> &'static str;
-    /// Start a new session. Interactive launches replace this process.
-    fn launch(&self, l: &Launch) -> Result<()>;
+    /// Start a new session. Headless launches return the detached process;
+    /// interactive launches replace this process and only return on error.
+    fn launch(&self, l: &Launch) -> Result<Option<Child>>;
     /// Continue a saved session headless, with `l.prompt` as the next turn.
-    fn resume(&self, l: &Launch, session_id: &str) -> Result<()>;
+    fn resume(&self, l: &Launch, session_id: &str) -> Result<Child>;
     /// Install whatever makes the harness talk to switchboard in `dir`.
     fn install_hooks(&self, dir: &Path) -> Result<()>;
 }
@@ -44,7 +45,7 @@ pub fn get(name: &str) -> Result<Box<dyn Harness>> {
 }
 
 /// Resume an idle agent's session because mail arrived.
-pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<()> {
+pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<Child> {
     let session = agent
         .session_id
         .as_deref()
@@ -117,7 +118,7 @@ fn exe() -> Result<String> {
 }
 
 /// Run `cmd` detached from this process, output appended to the agent's log.
-fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<()> {
+fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<Child> {
     let log = log_path(home, agent);
     fs::create_dir_all(log.parent().expect("has parent"))?;
     let out = OpenOptions::new().create(true).append(true).open(&log)?;
@@ -126,8 +127,7 @@ fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<()> {
         .stderr(out)
         .process_group(0)
         .spawn()
-        .with_context(|| format!("failed to start {:?}", cmd.get_program()))?;
-    Ok(())
+        .with_context(|| format!("failed to start {:?}", cmd.get_program()))
 }
 
 // ---- Claude Code -------------------------------------------------------------
@@ -176,17 +176,17 @@ impl Harness for ClaudeCode {
         "claude-code"
     }
 
-    fn launch(&self, l: &Launch) -> Result<()> {
+    fn launch(&self, l: &Launch) -> Result<Option<Child>> {
         let mut cmd = self.command(l)?;
         if l.interactive {
             cmd.arg(l.prompt);
             return Err(cmd.exec()).context("failed to exec claude");
         }
         cmd.args(["-p", l.prompt]);
-        spawn_detached(cmd, l.home, &l.agent.name)
+        spawn_detached(cmd, l.home, &l.agent.name).map(Some)
     }
 
-    fn resume(&self, l: &Launch, session_id: &str) -> Result<()> {
+    fn resume(&self, l: &Launch, session_id: &str) -> Result<Child> {
         let mut cmd = self.command(l)?;
         cmd.args(["--resume", session_id, "-p", l.prompt]);
         spawn_detached(cmd, l.home, &l.agent.name)

@@ -50,7 +50,7 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
         }),
     )?;
 
-    let started = start(home, &*harness, &agent, &task, &o);
+    let started = start(home, &mut client, &*harness, &agent, &task, &o);
     if let Err(e) = started {
         // Give the task back; the agent never ran.
         let _ = client.call("spawn_abort", json!({ "name": agent.name }));
@@ -61,6 +61,7 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
 
 fn start(
     home: &Path,
+    client: &mut Client,
     harness: &dyn harness::Harness,
     agent: &Agent,
     task: &Task,
@@ -93,7 +94,18 @@ fn start(
             harness::log_path(home, &agent.name).display()
         );
     }
-    harness.launch(&launch)
+    // The watchdog fails agents whose process dies. An interactive launch
+    // execs in place, so this process's pid becomes the harness's.
+    let record = |client: &mut Client, pid: u32| {
+        client.call("agent_pid", json!({ "name": agent.name, "pid": pid }))
+    };
+    if o.interactive {
+        record(client, std::process::id())?;
+    }
+    if let Some(child) = harness.launch(&launch)? {
+        record(client, child.id())?;
+    }
+    Ok(())
 }
 
 fn prompt(agent: &Agent, task: &Task, branch: &str) -> String {

@@ -1,7 +1,8 @@
 use rusqlite::Connection;
 
 /// Each entry upgrades the schema by one `user_version`. Append only.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE tasks (
     id              INTEGER PRIMARY KEY,
     created_at      INTEGER NOT NULL,
@@ -87,7 +88,10 @@ CREATE TABLE events (
     kind       TEXT NOT NULL,
     data       TEXT NOT NULL DEFAULT '{}'
 );
-"#];
+"#,
+    // 2: the harness process an agent runs in, for the watchdog.
+    "ALTER TABLE agents ADD COLUMN pid INTEGER;",
+];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;

@@ -33,7 +33,7 @@ const VISIBLE: &str = "(m.to_agent = ?1 OR (m.to_agent LIKE 'topic:%' AND m.from
      AND m.created_at >= COALESCE((SELECT created_at FROM agents WHERE name = ?1), 0)))";
 
 const AGENT_SELECT: &str = "SELECT id, created_at, name, harness, worktree_path, branch, \
-     session_id, status, last_seen_at FROM agents";
+     session_id, status, last_seen_at, pid FROM agents";
 
 const LEASE_SELECT: &str =
     "SELECT id, created_at, resource, holder, exclusive, expires_at FROM leases";
@@ -129,6 +129,84 @@ impl Store {
         )?;
         tx.commit()?;
         self.agent(name)
+    }
+
+    /// Record (or clear) the harness process an agent runs in.
+    pub fn set_agent_pid(&mut self, name: &str, pid: Option<i64>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE agents SET pid = ?2 WHERE name = ?1",
+            params![name, pid],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no agent named `{name}`")));
+        }
+        Ok(())
+    }
+
+    /// Mark the agents ready to resume as active again, forgetting their old
+    /// process so the watchdog does not mistake it for a crash.
+    pub fn wake(&mut self, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET status = 'active', pid = NULL WHERE name = ?1",
+            [name],
+        )?;
+        Ok(())
+    }
+
+    /// An agent's process died while it was working: mark it failed, free
+    /// its leases, reopen its tasks and tell the human. `note` adds context
+    /// (e.g. where its log is). Returns false if the agent is no longer
+    /// active with that process (nothing to do).
+    pub fn fail_agent(&mut self, name: &str, pid: i64, note: &str) -> Result<bool> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'failed' \
+             WHERE name = ?1 AND pid = ?2 AND status = 'active'",
+            params![name, pid],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let released = tx.execute("DELETE FROM leases WHERE holder = ?1", [name])?;
+        let tasks = claimed_by(&tx, name)?;
+        tx.execute(
+            "UPDATE tasks SET status = 'open', assignee = NULL, updated_at = ?2 \
+             WHERE assignee = ?1 AND status = 'claimed'",
+            params![name, now],
+        )?;
+        let reopened = if tasks.is_empty() {
+            "It held no task.".to_owned()
+        } else {
+            let list: Vec<String> = tasks
+                .iter()
+                .map(|t| format!("#{} {}", t.id, t.title))
+                .collect();
+            format!("Reopened: {}.", list.join("; "))
+        };
+        let args = SendArgs {
+            to: HUMAN.to_owned(),
+            subject: format!("{name} stopped unexpectedly"),
+            body: format!(
+                "The harness process ({pid}) exited while {name} was working. \
+                 Released {released} lease(s). {reopened} {note}"
+            )
+            .trim_end()
+            .to_owned(),
+            kind: Kind::Failed,
+            ..Default::default()
+        };
+        let (msg, _) = send_tx(&tx, now, name, &args, None)?;
+        event(
+            &tx,
+            now,
+            name,
+            "agent.failed",
+            json!({ "pid": pid, "released": released, "reopened": tasks.iter().map(|t| t.id).collect::<Vec<_>>() }),
+        )?;
+        tx.commit()?;
+        self.new_messages.push(msg);
+        Ok(true)
     }
 
     /// Register a new agent for `spawn` and claim its task, atomically.
@@ -734,6 +812,7 @@ fn agent_row(r: &Row) -> rusqlite::Result<Agent> {
         session_id: r.get(6)?,
         status: r.get(7)?,
         last_seen_at: r.get(8)?,
+        pid: r.get(9)?,
     })
 }
 
