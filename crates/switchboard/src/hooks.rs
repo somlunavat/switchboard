@@ -59,10 +59,8 @@ fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Opti
         json!({ "session_id": input["session_id"].as_str() }),
     )?;
     let mut lines = vec![format!(
-        "You are agent `{agent}`, coordinated by switchboard. Use the switchboard MCP tools \
-         (inbox, read, send, reply, ack, tasks_ready, claim, update_task, file_task, \
-         lease, release, done) to talk to other agents and the human. \
-         Open pull requests; never merge them."
+        "You are agent `{agent}`, coordinated by switchboard: use its MCP tools to \
+         talk to other agents and the human. Open pull requests; never merge them."
     )];
     if let Some(a) = &ctx.agent
         && let (Some(branch), Some(wt)) = (&a.branch, &a.worktree_path)
@@ -79,7 +77,10 @@ fn session_start(client: &mut Client, agent: &str, input: &Value) -> Result<Opti
         lines.push("You hold no task; call `tasks_ready` and `claim` one.".into());
     }
     if !ctx.leases.is_empty() {
-        lines.push(format!("Leases you hold: {}", lease_list(&ctx.leases)));
+        lines.push(format!(
+            "Leases you hold (renewed while you work): {}",
+            lease_list(&ctx.leases)
+        ));
     }
     if !ctx.unread.is_empty() {
         lines.push(format!("Unread mail: {}", mail_list(&ctx.unread)));
@@ -209,22 +210,29 @@ fn lease_list(leases: &[Lease]) -> String {
     leases
         .iter()
         .map(|l| {
-            format!(
-                "{} ({}, until {})",
-                l.resource,
-                if l.exclusive { "exclusive" } else { "shared" },
-                utc_hhmm(l.expires_at)
-            )
+            if l.exclusive {
+                l.resource.clone()
+            } else {
+                format!("{} (shared)", l.resource)
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
+/// The first few unread messages; the rest are a call to `inbox` away.
 fn mail_list(mail: &[InboxEntry]) -> String {
-    mail.iter()
+    const SHOWN: usize = 3;
+    let mut out = mail
+        .iter()
+        .take(SHOWN)
         .map(|m| format!("#{} from {} [{}] \"{}\"", m.id, m.from, m.kind, m.subject))
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    if mail.len() > SHOWN {
+        out.push_str(&format!("; {} more, see `inbox`", mail.len() - SHOWN));
+    }
+    out
 }
 
 /// `file` relative to the agent's checkout root, or `None` if outside it.

@@ -13,7 +13,7 @@ use crate::{Error, HUMAN, MAX_BODY_CHARS, Result, schema};
 
 const DEFAULT_LEASE_SECS: i64 = 30 * 60;
 const MAX_LEASE_SECS: i64 = 24 * 60 * 60;
-const PREVIEW_CHARS: usize = 160;
+const PREVIEW_CHARS: usize = 120;
 
 const TASK_SELECT: &str = "SELECT t.id, t.created_at, t.updated_at, t.title, t.body, t.status, \
      t.assignee, t.parent_id, t.discovered_from, t.branch, t.filed_by, \

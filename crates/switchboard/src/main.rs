@@ -6,6 +6,7 @@ mod client;
 mod daemon;
 mod harness;
 mod hooks;
+mod lean;
 mod mcp;
 mod notify;
 mod paths;
