@@ -11,58 +11,115 @@ permissions:
   contents: write
 
 jobs:
-  musl:
-    runs-on: ubuntu-latest
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ASSET: switchboard-${{ matrix.arch }}-linux-musl.tar.gz
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl -p switchboard
+          targets: ${{ env.TARGET }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      # Build bundled SQLite with musl's C toolchain, on either architecture.
+      - run: echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --target "$TARGET" -p switchboard
       - name: Package
         run: |
-          bin=target/x86_64-unknown-linux-musl/release/switchboard
+          bin=target/$TARGET/release/switchboard
           # Rust's musl target builds static-pie: "static-pie linked".
           file "$bin"
           file "$bin" | grep -Eq "static(-pie)? linked"
           ! readelf -l "$bin" | grep -q "Requesting program interpreter"
-          tar -czf switchboard-x86_64-linux-musl.tar.gz -C "$(dirname "$bin")" switchboard
-          sha256sum switchboard-x86_64-linux-musl.tar.gz > switchboard-x86_64-linux-musl.tar.gz.sha256
-      - uses: actions/upload-artifact@v4
+          tar -czf "$ASSET" -C "$(dirname "$bin")" switchboard
+          sha256sum "$ASSET" > "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
         with:
-          name: dist
-          path: switchboard-x86_64-linux-musl.tar.gz*
+          name: linux-${{ matrix.arch }}
+          path: ${{ env.ASSET }}*
 
-  # The README demo from the packaged binary on a bare Debian: no Rust, no
-  # Claude, only git.
-  smoke:
-    needs: musl
-    runs-on: ubuntu-latest
+  macos:
+    runs-on: macos-latest
+    env:
+      ASSET: switchboard-universal-macos.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p switchboard
+          cargo build --release --locked --target x86_64-apple-darwin -p switchboard
+      - name: Package
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/switchboard \
+            target/aarch64-apple-darwin/release/switchboard \
+            target/x86_64-apple-darwin/release/switchboard
+          lipo -archs dist/switchboard | grep -q "x86_64 arm64"
+          tar -czf "$ASSET" -C dist switchboard
+          shasum -a 256 "$ASSET" > "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: ${{ env.ASSET }}*
+
+  # The README demo from each packaged binary on a clean machine of its
+  # platform: no Rust, no Claude, only git.
+  smoke-linux:
+    needs: linux
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
     container: debian:stable-slim
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: dist
+          name: linux-${{ matrix.arch }}
       - run: apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
-      - run: sha256sum -c switchboard-x86_64-linux-musl.tar.gz.sha256
-      - run: tar -xzf switchboard-x86_64-linux-musl.tar.gz -C /usr/local/bin
+      - run: sha256sum -c switchboard-${{ matrix.arch }}-linux-musl.tar.gz.sha256
+      - run: tar -xzf switchboard-${{ matrix.arch }}-linux-musl.tar.gz -C /usr/local/bin
+      - run: sh .github/scripts/smoke.sh
+
+  smoke-macos:
+    needs: macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-universal
+      - run: shasum -a 256 -c switchboard-universal-macos.tar.gz.sha256
+      - run: |
+          mkdir -p "$HOME/bin"
+          tar -xzf switchboard-universal-macos.tar.gz -C "$HOME/bin"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
       - run: sh .github/scripts/smoke.sh
 
   publish:
-    needs: smoke
+    needs: [smoke-linux, smoke-macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: dist
+          path: dist
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
-            switchboard-x86_64-linux-musl.tar.gz switchboard-x86_64-linux-musl.tar.gz.sha256
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/*
