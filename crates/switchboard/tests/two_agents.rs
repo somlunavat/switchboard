@@ -12,6 +12,13 @@ use serde_json::{Value, json};
 const BIN: &str = env!("CARGO_BIN_EXE_switchboard");
 
 /// A private state dir and daemon, stopped and removed on drop.
+const GIT_IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "t"),
+    ("GIT_AUTHOR_EMAIL", "t@t"),
+    ("GIT_COMMITTER_NAME", "t"),
+    ("GIT_COMMITTER_EMAIL", "t@t"),
+];
+
 struct Env {
     home: PathBuf,
 }
@@ -1036,6 +1043,236 @@ fn agents_over_budget_are_not_resumed() {
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
     assert!(run(&["mail"]).contains("inbox empty"));
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn land_rebases_tests_and_fast_forwards() {
+    let env = Env::new("land");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    std::fs::write(repo.join("check.sh"), "! grep -q BAD *.txt\n").unwrap();
+    std::fs::write(repo.join(".switchboard.toml"), "test = \"sh check.sh\"\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let fake = base.join("claude");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            // land commits (rebases); CI runners have no git identity.
+            .envs(GIT_IDENTITY)
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Four agents finish: two clean, one whose work fails the tests, and
+    // one that changes the same line as the first.
+    let work: [(&str, &str, &str); 4] = [
+        ("add a", "a.txt", "a\n"),
+        ("add b", "b.txt", "b\n"),
+        ("add c", "c.txt", "BAD\n"),
+        ("edit shared", "shared.txt", "uno\n"),
+    ];
+    for (i, (title, file, body)) in work.iter().enumerate() {
+        run(&["spawn", title]);
+        let name = format!("agent-{}", i + 1);
+        let wt = worktrees.join(&name);
+        std::fs::write(wt.join(file), body).unwrap();
+        if i == 0 {
+            std::fs::write(wt.join("shared.txt"), "ONE\n").unwrap();
+        }
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", title]);
+        env.mcp(&name, &[("done", json!({"summary": "finished"}))]);
+    }
+
+    let plan = run(&["land", "--dry-run"]);
+    let order: Vec<&str> = plan
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(2))
+        .collect();
+    assert_eq!(
+        order,
+        ["agent-1", "agent-2", "agent-3", "agent-4"],
+        "{plan}"
+    );
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", "main"]).trim(),
+        "1",
+        "dry run changed main"
+    );
+
+    let out = run(&["land"]);
+    assert!(out.contains("landed   agent-1"), "{out}");
+    assert!(out.contains("landed   agent-2"), "{out}");
+    assert!(
+        out.contains("returned agent-3") && out.contains("fails after rebasing"),
+        "{out}"
+    );
+    assert!(
+        out.contains("returned agent-4") && out.contains("conflicts"),
+        "{out}"
+    );
+    // main moved, checkout included, with exactly the good work.
+    assert!(repo.join("a.txt").exists() && repo.join("b.txt").exists());
+    assert!(!repo.join("c.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "ONE\n"
+    );
+    // The returned agents were told why, and their branches left as they were.
+    let r = env.mcp("agent-4", &[("inbox", json!({}))]);
+    assert!(r[0].1.to_string().contains("shared.txt"), "{}", r[0].1);
+    assert_eq!(
+        git(&worktrees.join("agent-4"), &["status", "--porcelain"]),
+        ""
+    );
+    // Landing again finds nothing new from the landed agents.
+    let again = run(&["land", "agent-1"]);
+    assert!(again.contains("nothing beyond main"), "{again}");
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn land_with_a_remote_pushes_for_the_pull_request() {
+    let env = Env::new("land-remote");
+    let base = env.home.with_extension("repo");
+    let (repo, origin, worktrees) = (
+        base.join("repo"),
+        base.join("origin.git"),
+        base.join("worktrees"),
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(
+        &base,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let fake = base.join("claude");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            // land commits (rebases); CI runners have no git identity.
+            .envs(GIT_IDENTITY)
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["spawn", "add a"]);
+    let wt = worktrees.join("agent-1");
+    std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-q", "-m", "add a"]);
+    env.mcp("agent-1", &[("done", json!({"summary": "finished"}))]);
+    // Someone else lands on origin meanwhile: the agent's branch must be
+    // rebased onto it.
+    let other = base.join("other");
+    git(
+        &base,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join("z.txt"), "z\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "upstream"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let out = run(&["land"]);
+    assert!(
+        out.contains("landed   agent-1") && out.contains("pushed; merge with --merge"),
+        "{out}"
+    );
+    // The pushed branch sits on top of origin's main; main itself is untouched.
+    let pushed = git(&origin, &["log", "--format=%s", "switchboard/agent-1"]);
+    assert_eq!(
+        pushed.lines().collect::<Vec<_>>(),
+        ["add a", "upstream", "init"],
+        "{pushed}"
+    );
+    assert_eq!(
+        git(&origin, &["log", "--format=%s", "main"])
+            .lines()
+            .count(),
+        2
+    );
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
