@@ -9,7 +9,16 @@ Linux, MIT licensed.
 
 ## Install
 
-Download the static binary from the [latest release](https://github.com/somlunavat/switchboard/releases), or build it:
+Download a binary from the [latest release](https://github.com/somlunavat/switchboard/releases/latest):
+
+```sh
+# macOS (Apple Silicon and Intel)
+curl -fsSL https://github.com/somlunavat/switchboard/releases/latest/download/switchboard-universal-macos.tar.gz | sudo tar -xz -C /usr/local/bin
+# Linux (static; x86_64 or aarch64)
+curl -fsSL https://github.com/somlunavat/switchboard/releases/latest/download/switchboard-$(uname -m)-linux-musl.tar.gz | sudo tar -xz -C /usr/local/bin
+```
+
+Each tarball has a `.sha256` next to it. Or build from source:
 
 ```sh
 cargo install --git https://github.com/somlunavat/switchboard switchboard
