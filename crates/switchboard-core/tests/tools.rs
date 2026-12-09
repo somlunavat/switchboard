@@ -482,3 +482,45 @@ fn failed_agent_frees_its_work() {
     assert_eq!(mail[0].kind.as_str(), "failed");
     assert!(mail[0].body.contains("Reopened: #1 long job") && mail[0].body.contains("/x.log"));
 }
+
+#[test]
+fn reaped_agents_leave_status() {
+    let mut db = Db::new("reap");
+    let t = db.ok("human", "file_task", json!({"title": "small fix"}));
+    db.ok("a1", "claim", json!({"id": t["id"]}));
+    db.ok("a2", "inbox", json!({}));
+
+    let err = db.err("human", "agent_reap", json!({"name": "a1"}));
+    assert!(err.contains("a1 is still active"), "{err}");
+    // Idle but holding its task: waiting for an answer, not finished.
+    db.ok("a1", "set_status", json!({"status": "idle"}));
+    let err = db.err("human", "agent_reap", json!({"name": "a1"}));
+    assert!(err.contains("still holds #1"), "{err}");
+    assert!(
+        db.err("human", "agent_reap", json!({"name": "ghost"}))
+            .contains("no agent")
+    );
+
+    db.ok(
+        "a1",
+        "done",
+        json!({"task_id": t["id"], "summary": "fixed"}),
+    );
+    db.ok("human", "agent_reap", json!({"name": "a1"}));
+    let names: Vec<_> = db.ok("human", "status", json!({}))["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(names.contains(&"a2".to_owned()) && !names.contains(&"a1".to_owned()));
+    // Still resolvable, and only reaped once.
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a1"}))["name"],
+        "a1"
+    );
+    assert!(
+        db.err("human", "agent_reap", json!({"name": "a1"}))
+            .contains("already reaped")
+    );
+}

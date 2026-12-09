@@ -91,6 +91,8 @@ CREATE TABLE events (
 "#,
     // 2: the harness process an agent runs in, for the watchdog.
     "ALTER TABLE agents ADD COLUMN pid INTEGER;",
+    // 3: reaped agents keep their row (and name) but leave every listing.
+    "ALTER TABLE agents ADD COLUMN reaped_at INTEGER;",
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
