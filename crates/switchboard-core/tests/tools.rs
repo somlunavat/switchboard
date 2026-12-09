@@ -565,3 +565,57 @@ fn active_agents_keep_their_leases() {
     db.err("a3", "lease", json!({"resource": "path:src/main.rs"}));
     db.ok("a3", "lease", json!({"resource": "path:docs/readme.md"}));
 }
+
+#[test]
+fn prune_keeps_mail_still_owed_an_ack() {
+    let mut db = Db::new("prune");
+    db.ok("a1", "inbox", json!({}));
+    let read = db.ok("a2", "send", json!({"to": "a1", "subject": "fyi"}));
+    let owed = db.ok(
+        "a2",
+        "send",
+        json!({"to": "a1", "subject": "sign off?", "ack_required": true}),
+    );
+    let acked = db.ok(
+        "a2",
+        "send",
+        json!({"to": "a1", "subject": "ok?", "ack_required": true}),
+    );
+    db.ok("a1", "read", json!({"id": read["id"]}));
+    db.ok("a1", "ack", json!({"id": acked["id"]}));
+    db.ok(
+        "a1",
+        "lease",
+        json!({"resource": "port:3000", "ttl_secs": 60}),
+    );
+    let t = db.ok("human", "file_task", json!({"title": "old task"}));
+
+    db.advance(31 * 86_400);
+    let fresh = db.ok("a2", "send", json!({"to": "a1", "subject": "new"}));
+    let pruned = db.store.prune(30).unwrap();
+    assert_eq!(pruned.messages, 2, "{pruned:?}");
+    assert_eq!(pruned.leases, 1);
+    assert!(pruned.events >= 5 && pruned.receipts >= 2, "{pruned:?}");
+
+    let inbox: Vec<i64> = db
+        .ok("a1", "inbox", json!({}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        inbox,
+        [owed["id"].as_i64().unwrap(), fresh["id"].as_i64().unwrap()]
+    );
+    assert!(
+        db.err("a1", "read", json!({"id": read["id"]}))
+            .contains("no message")
+    );
+    assert_eq!(
+        db.ok("human", "task_show", json!({"id": t["id"]}))["title"],
+        "old task"
+    );
+    // Nothing left to prune.
+    assert_eq!(db.store.prune(30).unwrap().messages, 0);
+}
