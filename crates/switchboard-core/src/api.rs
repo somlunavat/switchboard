@@ -101,6 +101,15 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
             Ok(Value::Null)
         }
         "agent_show" => to(store.agent(&args::<NameArgs>(a)?.name)?),
+        "task_queue" => {
+            let a: IdsArgs = args(a)?;
+            to(store.queue(&a.ids)?)
+        }
+        "agent_attach" => to(store.attach_agent(&args::<NameArgs>(a)?.name)?),
+        "agent_detach" => {
+            store.detach_agent(&args::<NameArgs>(a)?.name)?;
+            Ok(Value::Null)
+        }
         "agent_reap" => {
             store.reap_agent(&args::<NameArgs>(a)?.name)?;
             Ok(Value::Null)
@@ -121,6 +130,10 @@ pub fn dispatch(store: &mut Store, agent: &str, op: &str, a: Value) -> Result<Va
         }
         "new_mail" => to(store.new_mail(agent, args::<MarkReadArgs>(a)?.mark_read)?),
         "check_edit" => to(store.check_edit(agent, &args::<PathArgs>(a)?.path)?),
+        "edit" => {
+            let a: EditArgs = args(a)?;
+            to(store.edit(agent, &a.path, a.lock)?)
+        }
         "set_status" if agent != HUMAN => to(store.set_agent_status(agent, args(a)?)?),
 
         _ => Err(crate::Error::Invalid(format!("unknown operation `{op}`"))),

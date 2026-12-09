@@ -127,7 +127,7 @@ pub fn print_sent(m: &Message) {
 
 pub fn print_leases(leases: &[Lease]) {
     if leases.is_empty() {
-        println!("no active leases");
+        println!("no locks held");
     }
     for l in leases {
         println!(
@@ -140,19 +140,36 @@ pub fn print_leases(leases: &[Lease]) {
     }
 }
 
-pub fn print_status(s: &Status) {
+/// `usage` gives what an agent has used, when it has run; `window` is the
+/// plan's usage window, when known.
+pub fn print_status(
+    s: &Status,
+    usage: impl Fn(&str) -> Option<crate::activity::Usage>,
+    window: Option<String>,
+) {
+    if let Some(w) = window {
+        println!("plan usage  {w}\n");
+    }
     println!("agents");
     if s.agents.is_empty() {
         println!("  none");
     }
     for a in &s.agents {
         println!(
-            "  {:<12} {:<7} {:<24} seen {}",
+            "  {:<12} {:<7} {:<24} {:>16}  seen {}",
             a.name,
-            a.status,
+            a.state(),
             a.branch.as_deref().unwrap_or("-"),
+            usage(&a.name).map_or(String::new(), |u| crate::activity::usage_cell(&u)),
             ago(s.now, a.last_seen_at)
         );
+        if let Some(t) = a.paused_until {
+            println!(
+                "  {:<12} usage limit reached; resumes {}",
+                "",
+                switchboard_core::utc_hhmm(t)
+            );
+        }
     }
     println!("\ntasks");
     if s.tasks.is_empty() {
@@ -161,7 +178,7 @@ pub fn print_status(s: &Status) {
     for t in &s.tasks {
         println!("  {}", task_line(t));
     }
-    println!("\nleases");
+    println!("\nlocks");
     if s.leases.is_empty() {
         println!("  none");
     }

@@ -1,6 +1,7 @@
 //! The daemon: sole owner of the database. Serves newline-delimited JSON
 //! requests on a Unix socket, one thread per connection.
 
+use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -16,9 +17,11 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchboard_core::api::{Request, Response, dispatch};
-use switchboard_core::model::{Agent, AgentStatus, Message};
-use switchboard_core::{HUMAN, Result as CoreResult, Store};
+use switchboard_core::model::{Agent, AgentStatus, Kind, Message, SendArgs};
+use switchboard_core::{HUMAN, Result as CoreResult, SYSTEM, Store};
 
+use crate::config::Config;
+use crate::conflicts::{self, Work};
 use crate::{harness, notify, paths};
 
 /// The Stop hook may wait at most this long in one request.
@@ -30,13 +33,50 @@ const DEFAULT_WATCHDOG_SECS: u64 = 15;
 /// everything.
 const DEFAULT_RETENTION_DAYS: i64 = 30;
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the scheduler looks for queued tasks to start agents on.
+const DEFAULT_SCHEDULE_SECS: u64 = 5;
+/// A spawn not yet visible as a claimed task counts against the limit for
+/// at most this long.
+const LAUNCH_GRACE: Duration = Duration::from_secs(120);
+
+/// A woken agent resumes this long after the mail that woke it, so mail
+/// arriving together is handled in one run.
+const DEFAULT_WAKE_DELAY_SECS: u64 = 10;
+
+/// A queued task whose agents have failed this many times is taken off the
+/// queue instead of getting another; `SWITCHBOARD_MAX_FAILURES` overrides.
+const DEFAULT_MAX_FAILURES: i64 = 3;
+
+/// Agents the scheduler starts together launch this far apart, so later
+/// ones can read the prompt cache the first one writes rather than each
+/// writing it (a cache entry is readable once its first response starts).
+const START_STAGGER: Duration = Duration::from_secs(5);
+
+/// Paused agents resume this far apart once the usage limit resets, so they
+/// do not all start at the same moment.
+const RESUME_STAGGER: Duration = Duration::from_secs(5);
+
+/// How often agents' branches are checked against each other;
+/// `SWITCHBOARD_CONFLICT_SECS=0` turns it off.
+const DEFAULT_CONFLICT_SECS: u64 = 60;
 
 struct Shared {
     home: PathBuf,
+    /// The repository's main checkout, resolved once: the daemon's working
+    /// directory may be a worktree that is later removed. None when the
+    /// daemon runs outside a repository (SWITCHBOARD_HOME set elsewhere).
+    repo: Option<PathBuf>,
     store: Mutex<Store>,
     /// Signalled whenever mail is committed; paired with `store`.
     mail: Condvar,
     notifier: Option<Sender<Message>>,
+    /// Tasks the scheduler started an agent on, and when, until the agent
+    /// shows up as having claimed them.
+    launching: Mutex<HashMap<i64, Instant>>,
+    /// Agents' log usage, read incrementally.
+    meter: Mutex<crate::activity::Meter>,
+    /// Agents woken and about to resume, with the mail they resume for.
+    waking: Mutex<HashMap<String, Vec<Message>>>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -65,11 +105,19 @@ pub fn run(home: &Path) -> Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     eprintln!("switchboard: listening on {}", sock.display());
 
+    let repo = paths::main_checkout();
+    if let Err(e) = &repo {
+        eprintln!("switchboard: not in a repository, so no conflict checks or budgets: {e:#}");
+    }
     let shared = Arc::new(Shared {
         home: home.to_owned(),
+        repo: repo.ok(),
         store: Mutex::new(store),
         mail: Condvar::new(),
         notifier: notify::start(),
+        launching: Mutex::new(HashMap::new()),
+        meter: Mutex::new(crate::activity::Meter::default()),
+        waking: Mutex::new(HashMap::new()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -94,6 +142,38 @@ pub fn run(home: &Path) -> Result<()> {
                 }
             }
         });
+    }
+    let every = std::env::var("SWITCHBOARD_CONFLICT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CONFLICT_SECS);
+    if let Some(repo) = shared.repo.clone() {
+        let shared = shared.clone();
+        let every = std::env::var("SWITCHBOARD_SCHEDULE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_SCHEDULE_SECS)
+            .max(1);
+        thread::spawn(move || {
+            loop {
+                shared.schedule(&repo);
+                thread::sleep(Duration::from_secs(every));
+            }
+        });
+    }
+    match shared.repo.clone() {
+        Some(repo) if every > 0 => {
+            let shared = shared.clone();
+            // Its own thread: git on large repositories must not delay the
+            // process watchdog.
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(every));
+                    shared.check_conflicts(&repo);
+                }
+            });
+        }
+        _ => {}
     }
     for stream in listener.incoming() {
         match stream {
@@ -170,6 +250,9 @@ impl Shared {
             return;
         }
         let resume = self.wake_idle(&mut store, &fresh);
+        // Waking can itself send mail (budget notices): deliver that too.
+        let more = store.take_new_messages();
+        let fresh: Vec<Message> = fresh.into_iter().chain(more).collect();
         drop(store);
         self.mail.notify_all();
         for msg in fresh {
@@ -180,9 +263,24 @@ impl Shared {
                 let _ = tx.send(msg);
             }
         }
-        for (agent, prompt) in resume {
+        let delay = Duration::from_secs(
+            std::env::var("SWITCHBOARD_WAKE_DELAY_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_WAKE_DELAY_SECS),
+        );
+        for agent in resume {
             let shared = self.clone();
-            thread::spawn(move || shared.resume(&agent, &prompt));
+            thread::spawn(move || {
+                thread::sleep(delay);
+                let mail = shared
+                    .waking
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&agent.name)
+                    .unwrap_or_default();
+                shared.resume(&agent, &wake_prompt(&mail));
+            });
         }
     }
 
@@ -220,38 +318,371 @@ impl Shared {
         }
     }
 
+    /// The watchdog: fail agents whose process died, pause those the
+    /// usage limit stopped, and resume paused agents once it resets.
     fn check_processes(self: &Arc<Self>) {
-        let watched: Vec<(String, i64)> = match self.lock().agents() {
-            Ok(agents) => agents
-                .into_iter()
-                .filter(|a| a.status == AgentStatus::Active)
-                .filter_map(|a| Some((a.name, a.pid?)))
-                .collect(),
+        let agents = match self.lock().agents() {
+            Ok(agents) => agents,
             Err(e) => {
                 eprintln!("switchboard: watchdog could not list agents: {e}");
                 return;
             }
         };
-        for (name, pid) in watched {
-            if process_alive(pid) {
+        let now = unix_now();
+        for a in &agents {
+            match (a.status, a.pid) {
+                (AgentStatus::Active, Some(pid)) if !process_alive(pid) => {
+                    if let Some(until) = self.limited_until(&a.name, now) {
+                        self.pause(&a.name, Some(pid), until);
+                    } else if self.finished(&a.name) {
+                        self.end(&a.name, pid);
+                    } else {
+                        self.fail(&a.name, pid);
+                    }
+                }
+                // Stopped by the limit mid-turn, with its session ended
+                // normally (the Stop hook ran): pause it too.
+                (AgentStatus::Idle, _) if a.paused_until.is_none() => {
+                    if let Some(until) = self.limited_until(&a.name, now) {
+                        self.pause(&a.name, None, until);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.resume_paused(&agents, now);
+    }
+
+    /// Whether `agent`'s latest run ended with a successful result.
+    fn finished(&self, agent: &str) -> bool {
+        self.meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&harness::log_path(&self.home, agent))
+            .finished
+    }
+
+    fn end(&self, name: &str, pid: i64) {
+        match self.lock().end_agent(name, pid) {
+            Ok(true) => eprintln!("switchboard: {name}'s session ended; now idle"),
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: watchdog could not idle {name}: {e}"),
+        }
+    }
+
+    fn fail(self: &Arc<Self>, name: &str, pid: i64) {
+        let note = format!("Log: {}", harness::log_path(&self.home, name).display());
+        let mut store = self.lock();
+        match store.fail_agent(name, pid, &note) {
+            Ok(true) => {
+                eprintln!("switchboard: {name} (pid {pid}) died; marked failed");
+                self.after_commit(store);
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
+        }
+    }
+
+    /// When the usage limit that stopped `agent` lifts, if its latest
+    /// request was refused for it.
+    fn limited_until(&self, agent: &str, now: i64) -> Option<i64> {
+        let log = harness::log_path(&self.home, agent);
+        let usage = self
+            .meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&log);
+        usage.limit?.blocked_until(now)
+    }
+
+    fn pause(self: &Arc<Self>, name: &str, pid: Option<i64>, until: i64) {
+        let mut store = self.lock();
+        match store.pause_agent(name, pid, until) {
+            Ok(true) => {
+                eprintln!("switchboard: {name} hit the usage limit; paused until {until}");
+                // One notice per reset, however many agents it stops.
+                let notice = SendArgs {
+                    to: HUMAN.to_owned(),
+                    subject: format!(
+                        "usage limit reached: agents paused until {}",
+                        switchboard_core::utc_hhmm(until)
+                    ),
+                    body: "Your plan's usage limit stopped an agent. Agents it stops pause \
+                           instead of failing, keep their tasks, and resume on their own \
+                           after the reset; no new agents start until then. \
+                           `switchboard status` shows which are paused."
+                        .to_owned(),
+                    kind: Kind::Info,
+                    idempotency_key: Some(format!("limit:{until}")),
+                    ..Default::default()
+                };
+                if let Err(e) = store.send(name, notice) {
+                    eprintln!("switchboard: could not report the limit: {e}");
+                }
+                self.after_commit(store);
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("switchboard: could not pause {name}: {e}"),
+        }
+    }
+
+    /// Resume agents whose pause is over, a few seconds apart.
+    fn resume_paused(self: &Arc<Self>, agents: &[Agent], now: i64) {
+        let due: Vec<&Agent> = agents
+            .iter()
+            .filter(|a| a.status == AgentStatus::Idle)
+            .filter(|a| a.paused_until.is_some_and(|t| t <= now))
+            .collect();
+        for (i, a) in due.into_iter().enumerate() {
+            let mut store = self.lock();
+            if let Some(notice) = self.over_budget(&a.name) {
+                let _ = store.send(&a.name, notice);
+                self.after_commit(store);
                 continue;
             }
-            let note = format!("Log: {}", harness::log_path(&self.home, &name).display());
-            let mut store = self.lock();
-            match store.fail_agent(&name, pid, &note) {
-                Ok(true) => {
-                    eprintln!("switchboard: {name} (pid {pid}) died; marked failed");
-                    self.after_commit(store);
-                }
-                Ok(false) => {}
-                Err(e) => eprintln!("switchboard: watchdog could not fail {name}: {e}"),
+            if store.wake(&a.name).is_err() {
+                continue;
             }
+            drop(store);
+            eprintln!("switchboard: the usage limit reset; resuming {}", a.name);
+            let shared = self.clone();
+            let agent = a.clone();
+            thread::spawn(move || {
+                thread::sleep(RESUME_STAGGER * i as u32);
+                shared.resume(
+                    &agent,
+                    "switchboard: your plan's usage limit has reset. Continue the task you \
+                     were working on when it stopped; do not redo work that is already done. \
+                     Check `inbox` for mail that arrived meanwhile.",
+                );
+            });
+        }
+    }
+
+    /// Some agent is paused for the usage limit. Until all have resumed,
+    /// nothing new starts: they hold claimed tasks and go first.
+    fn limit_in_force(agents: &[Agent]) -> bool {
+        agents.iter().any(|a| a.paused_until.is_some())
+    }
+
+    /// Start agents on queued tasks that are ready, keeping at most
+    /// `max_agents` working. Each start runs `switchboard spawn`, as a human
+    /// would; one that fails takes its task off the queue and says why.
+    fn schedule(self: &Arc<Self>, repo: &Path) {
+        let stagger = std::env::var("SWITCHBOARD_START_STAGGER_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(START_STAGGER, Duration::from_secs);
+        let Ok(config) = Config::load(repo) else {
+            return;
+        };
+        let (working, ready) = {
+            let store = self.lock();
+            let Ok(agents) = store.agents() else {
+                return;
+            };
+            // Out of usage, or paused agents still to resume first.
+            if Self::limit_in_force(&agents) {
+                return;
+            }
+            let working = agents
+                .iter()
+                .filter(|a| a.status == AgentStatus::Active)
+                .count();
+            (working, store.queued_ready().unwrap_or_default())
+        };
+        let ready = self.drop_failing(ready);
+        let mut launching = self
+            .launching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let open: std::collections::HashSet<i64> = ready.iter().map(|t| t.id).collect();
+        // Started agents count until their claim shows (the task is no
+        // longer ready) or the grace period passes.
+        launching.retain(|id, at| open.contains(id) && at.elapsed() < LAUNCH_GRACE);
+        let slots = config
+            .max_agents()
+            .saturating_sub(working + launching.len());
+        let start: Vec<i64> = ready
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !launching.contains_key(id))
+            .take(slots)
+            .collect();
+        for (i, id) in start.into_iter().enumerate() {
+            launching.insert(id, Instant::now());
+            let shared = self.clone();
+            let repo = repo.to_owned();
+            thread::spawn(move || {
+                thread::sleep(stagger * i as u32);
+                shared.start(&repo, id);
+            });
+        }
+    }
+
+    /// `ready` without tasks whose agents keep failing: those go off the
+    /// queue, and the human is told, rather than starting agent after agent.
+    fn drop_failing(
+        self: &Arc<Self>,
+        ready: Vec<switchboard_core::model::Task>,
+    ) -> Vec<switchboard_core::model::Task> {
+        let max = std::env::var("SWITCHBOARD_MAX_FAILURES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_MAX_FAILURES);
+        let mut store = self.lock();
+        let (keep, drop): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .partition(|t| store.task_failures(t.id).unwrap_or(0) < max);
+        for t in &drop {
+            let _ = store.unqueue(t.id);
+            let notice = SendArgs {
+                to: HUMAN.to_owned(),
+                subject: format!("#{} failed {max} times; off the queue", t.id),
+                body: format!(
+                    "Agents working on #{} \"{}\" stopped unexpectedly {max} times, so no more \
+                     are started on it. Their logs are in `switchboard logs`. When the cause is \
+                     fixed, `switchboard task queue {}` queues it again.",
+                    t.id, t.title, t.id
+                ),
+                kind: Kind::Failed,
+                ..Default::default()
+            };
+            if let Err(e) = store.send(SYSTEM, notice) {
+                eprintln!("switchboard: could not report #{}: {e}", t.id);
+            }
+        }
+        if !drop.is_empty() {
+            self.after_commit(store);
+        }
+        keep
+    }
+
+    fn start(self: &Arc<Self>, repo: &Path, id: i64) {
+        let out = std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .args(["spawn", &id.to_string()])
+                .current_dir(repo)
+                .env("SWITCHBOARD_HOME", &self.home)
+                .env_remove("SWITCHBOARD_AGENT")
+                .stdin(Stdio::null())
+                .output()
+        });
+        let why = match out {
+            Ok(o) if o.status.success() => {
+                eprintln!("switchboard: scheduled an agent on #{id}");
+                return;
+            }
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("switchboard: could not start an agent on #{id}: {why}");
+        let mut store = self.lock();
+        let _ = store.unqueue(id);
+        let notice = SendArgs {
+            to: HUMAN.to_owned(),
+            subject: format!("could not start an agent on #{id}"),
+            body: format!("{why}\nThe task is off the queue; `switchboard spawn {id}` retries it."),
+            kind: Kind::Failed,
+            ..Default::default()
+        };
+        if let Err(e) = store.send(SYSTEM, notice) {
+            eprintln!("switchboard: could not report it: {e}");
+        }
+        self.after_commit(store);
+    }
+
+    /// The notice for the human if `agent` has spent its budget
+    /// (`[budget] per_agent_usd`), None while it may go on working.
+    fn over_budget(&self, agent: &str) -> Option<SendArgs> {
+        let budget = Config::load(self.repo.as_ref()?).ok()?.budget;
+        if budget.per_agent_usd.is_none() && budget.per_agent_tokens.is_none() {
+            return None;
+        }
+        let used = self
+            .meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage(&harness::log_path(&self.home, agent));
+        let (cap, key, setting) = match (budget.per_agent_tokens, budget.per_agent_usd) {
+            (Some(t), _) if used.tokens.total() >= t => (
+                format!("{} token", crate::activity::short_count(t)),
+                format!("tokens:{t}"),
+                "per_agent_tokens",
+            ),
+            (_, Some(usd)) if used.usd >= usd => {
+                (format!("${usd:.2}"), format!("{usd}"), "per_agent_usd")
+            }
+            _ => return None,
+        };
+        Some(SendArgs {
+            to: HUMAN.to_owned(),
+            subject: format!("{agent} reached its {cap} budget"),
+            body: format!(
+                "{agent} has used {} tokens (~${:.2} at API prices) over {} runs, so it is \
+                 not resumed. To let it go on, raise [budget] {setting} in \
+                 .switchboard.toml and send it a message, or `switchboard attach {agent}` to \
+                 take over yourself.",
+                crate::activity::short_count(used.tokens.total()),
+                used.usd,
+                used.runs
+            ),
+            kind: Kind::Blocked,
+            idempotency_key: Some(format!("budget:{agent}:{key}")),
+            ..Default::default()
+        })
+    }
+
+    /// Tell agents whose work collides, and the human when committed work
+    /// will conflict. Each finding is reported once (see `Finding::messages`).
+    fn check_conflicts(self: &Arc<Self>, repo: &Path) {
+        let agents = match self.lock().agents() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("switchboard: conflict check could not list agents: {e}");
+                return;
+            }
+        };
+        let working = |s: AgentStatus| matches!(s, AgentStatus::Active | AgentStatus::Idle);
+        let work: Vec<Work> = agents
+            .iter()
+            .filter(|a| working(a.status))
+            .filter_map(|a| {
+                let worktree = PathBuf::from(a.worktree_path.as_deref()?);
+                let branch = a.branch.clone()?;
+                worktree.is_dir().then(|| Work {
+                    agent: a.name.clone(),
+                    branch,
+                    worktree,
+                })
+            })
+            .collect();
+        if work.len() < 2 {
+            return;
+        }
+        let config = Config::load(repo).unwrap_or_default();
+        for finding in conflicts::scan(repo, &work, |f| config.is_shared(f)) {
+            let mut store = self.lock();
+            for (from, msg) in finding.messages() {
+                if let Err(e) = store.send(&from, msg) {
+                    eprintln!("switchboard: could not report a conflict: {e}");
+                }
+            }
+            self.after_commit(store);
         }
     }
 
     /// Block until `agent` has mail it has not seen, or the timeout passes.
     /// Returns that mail, marked read (the Stop hook shows it in full).
-    fn wait_mail(&self, agent: &str, timeout_secs: u64) -> CoreResult<Value> {
+    fn wait_mail(self: &Arc<Self>, agent: &str, timeout_secs: u64) -> CoreResult<Value> {
+        // Over budget: let the session end now instead of handing it more work.
+        if let Some(notice) = self.over_budget(agent) {
+            let mut store = self.lock();
+            store.touch_agent(agent)?;
+            store.send(agent, notice)?;
+            self.after_commit(store);
+            return Ok(json!([]));
+        }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut store = self.lock();
         store.touch_agent(agent)?;
@@ -273,26 +704,68 @@ impl Shared {
     }
 
     /// Agents whose session ended while waiting (status `idle`) are resumed
-    /// when direct mail arrives. Marks them active so each resumes once.
-    fn wake_idle(&self, store: &mut Store, fresh: &[Message]) -> Vec<(Agent, String)> {
+    /// when mail that needs them arrives (see `wakes`). Marks them active so
+    /// each resumes once; mail arriving before the resume joins it. Returns
+    /// the agents to resume.
+    fn wake_idle(&self, store: &mut Store, fresh: &[Message]) -> Vec<Agent> {
+        let mut waking = self.waking.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         for msg in fresh {
+            if let Some(batch) = waking.get_mut(&msg.to_agent) {
+                batch.push(msg.clone());
+                continue;
+            }
+            if !wakes(msg) {
+                continue;
+            }
             let Ok(agent) = store.agent(&msg.to_agent) else {
                 continue;
             };
-            if agent.status != AgentStatus::Idle || agent.session_id.is_none() {
+            // A paused agent reads its mail when the limit resets.
+            if agent.status != AgentStatus::Idle
+                || agent.session_id.is_none()
+                || agent.paused_until.is_some()
+            {
+                continue;
+            }
+            if let Some(notice) = self.over_budget(&agent.name) {
+                // Leave it idle; the human decides. Sent once per budget.
+                if let Err(e) = store.send(&agent.name, notice) {
+                    eprintln!("switchboard: could not send a budget notice: {e}");
+                }
                 continue;
             }
             if store.wake(&agent.name).is_ok() {
-                let prompt = format!(
-                    "switchboard: new mail #{} from `{}`: \"{}\". Call `inbox` and handle it.",
-                    msg.id, msg.from_agent, msg.subject
-                );
-                out.push((agent, prompt));
+                waking.insert(agent.name.clone(), vec![msg.clone()]);
+                out.push(agent);
             }
         }
         out
     }
+}
+
+/// Whether `msg` is worth resuming an idle agent for. Plain `info` from
+/// another agent is not: it is read when the agent next works.
+fn wakes(msg: &Message) -> bool {
+    msg.from_agent == HUMAN || msg.ack_required || msg.kind != Kind::Info
+}
+
+/// What a woken agent is told: the mail it was woken for.
+fn wake_prompt(mail: &[Message]) -> String {
+    let list: Vec<String> = mail
+        .iter()
+        .map(|m| format!("#{} from `{}`: \"{}\"", m.id, m.from_agent, m.subject))
+        .collect();
+    format!(
+        "switchboard: new mail {}. Call `inbox` and handle it.",
+        list.join("; ")
+    )
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Whether `pid` is a live process. If the check itself can't run, assume

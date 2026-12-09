@@ -33,7 +33,7 @@ const VISIBLE: &str = "(m.to_agent = ?1 OR (m.to_agent LIKE 'topic:%' AND m.from
      AND m.created_at >= COALESCE((SELECT created_at FROM agents WHERE name = ?1), 0)))";
 
 const AGENT_SELECT: &str = "SELECT id, created_at, name, harness, worktree_path, branch, \
-     session_id, status, last_seen_at, pid FROM agents";
+     session_id, status, last_seen_at, pid, paused_until FROM agents";
 
 const LEASE_SELECT: &str =
     "SELECT id, created_at, resource, holder, exclusive, expires_at FROM leases";
@@ -145,14 +145,116 @@ impl Store {
         Ok(())
     }
 
+    /// The human takes over `name`'s session in a terminal. The agent counts
+    /// as active with no process to watch, so stopping its headless run is
+    /// not taken for a crash, and mail is not resumed headlessly meanwhile.
+    /// Returns the headless process to stop, if one is running.
+    pub fn attach_agent(&mut self, name: &str) -> Result<Option<i64>> {
+        let a = self.agent(name)?;
+        if a.session_id.is_none() || a.worktree_path.is_none() {
+            return Err(Error::Invalid(format!(
+                "`{name}` has no session to attach to yet"
+            )));
+        }
+        if matches!(a.status, AgentStatus::Done | AgentStatus::Failed) {
+            return Err(Error::Invalid(format!(
+                "`{name}` is {}; nothing to attach to",
+                a.status
+            )));
+        }
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE agents SET status = 'active', pid = NULL WHERE name = ?1",
+            [name],
+        )?;
+        event(&tx, now, HUMAN, "agent.attached", json!({ "agent": name }))?;
+        tx.commit()?;
+        Ok(a.pid)
+    }
+
+    /// The human's terminal session on `name` ended: back to idle, so mail
+    /// resumes it headlessly again.
+    pub fn detach_agent(&mut self, name: &str) -> Result<()> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle' WHERE name = ?1 AND status = 'active' AND pid IS NULL",
+            [name],
+        )?;
+        if n > 0 {
+            event(&tx, now, HUMAN, "agent.detached", json!({ "agent": name }))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mark the agents ready to resume as active again, forgetting their old
     /// process so the watchdog does not mistake it for a crash.
     pub fn wake(&mut self, name: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE agents SET status = 'active', pid = NULL WHERE name = ?1",
+            "UPDATE agents SET status = 'active', pid = NULL, paused_until = NULL WHERE name = ?1",
             [name],
         )?;
         Ok(())
+    }
+
+    /// The plan's usage limit stopped `name`: idle until `until`, when the
+    /// daemon resumes it. Its tasks stay claimed, but its leases go, so
+    /// others are not blocked for hours. `pid` is the process that stopped
+    /// (None for an agent already idle). Returns false if there was
+    /// nothing to change.
+    pub fn pause_agent(&mut self, name: &str, pid: Option<i64>, until: i64) -> Result<bool> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle', pid = NULL, paused_until = ?3 \
+             WHERE name = ?1 AND paused_until IS NULL AND session_id IS NOT NULL \
+             AND ((status = 'active' AND pid = ?2) OR (status = 'idle' AND ?2 IS NULL))",
+            params![name, pid, until],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let released = tx.execute("DELETE FROM leases WHERE holder = ?1", [name])?;
+        event(
+            &tx,
+            now,
+            name,
+            "agent.paused",
+            json!({ "until": until, "released": released }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// How many agents have failed while holding task `id`.
+    pub fn task_failures(&self, id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM events WHERE kind = 'agent.failed' \
+             AND EXISTS (SELECT 1 FROM json_each(data, '$.reopened') WHERE value = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// An agent's session ended normally but its Stop hook did not mark it
+    /// idle (the hook was cut short, e.g. by its timeout). Mark it idle, so
+    /// mail resumes it, with its task and leases as they were. Returns
+    /// false if the agent is no longer active with that process.
+    pub fn end_agent(&mut self, name: &str, pid: i64) -> Result<bool> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE agents SET status = 'idle', pid = NULL \
+             WHERE name = ?1 AND pid = ?2 AND status = 'active'",
+            params![name, pid],
+        )?;
+        if n > 0 {
+            event(&tx, now, name, "agent.ended", json!({ "pid": pid }))?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// An agent's process died while it was working: mark it failed, free
@@ -472,6 +574,48 @@ impl Store {
         get_task(&self.conn, id)
     }
 
+    /// Queue open tasks for the scheduler, which starts an agent on each as
+    /// it becomes ready and a slot frees up. Returns how many were queued.
+    pub fn queue(&mut self, ids: &[i64]) -> Result<usize> {
+        let now = self.now();
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for &id in ids {
+            let task = get_task(&tx, id)?;
+            if task.status != TaskStatus::Open {
+                return Err(Error::Invalid(format!(
+                    "task #{id} is {}; only open tasks can be queued",
+                    task.status
+                )));
+            }
+            n += tx.execute(
+                "INSERT OR IGNORE INTO queue (task_id, queued_at) VALUES (?1, ?2)",
+                params![id, now],
+            )?;
+        }
+        event(&tx, now, HUMAN, "task.queued", json!({ "ids": ids }))?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Take `id` off the queue, e.g. because an agent could not be started.
+    pub fn unqueue(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM queue WHERE task_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Queued tasks that are ready to start, oldest first.
+    pub fn queued_ready(&self) -> Result<Vec<Task>> {
+        query_tasks(
+            &self.conn,
+            &format!(
+                "{TASK_SELECT} WHERE t.id IN (SELECT task_id FROM queue) AND {READY} ORDER BY t.id"
+            ),
+            [],
+        )
+    }
+
     pub fn tasks(&self, a: &TaskListArgs) -> Result<Vec<Task>> {
         let filter = if a.ready {
             READY.to_owned()
@@ -787,6 +931,48 @@ impl Store {
             .find(|l| glob::matches(&l.resource["path:".len()..], &path)))
     }
 
+    /// `agent` is about to edit `path`. Blocked if another agent holds it
+    /// exclusively; otherwise, with `lock`, take an exclusive lease on the
+    /// file unless one of the agent's own leases already covers it. A lock
+    /// that would overlap someone's shared lease is skipped, not an error:
+    /// shared leases admit edits.
+    pub fn edit(&mut self, agent: &str, path: &str, lock: bool) -> Result<EditCheck> {
+        if let Some(l) = self.check_edit(agent, path)? {
+            return Ok(EditCheck {
+                blocked: Some(l),
+                locked: None,
+            });
+        }
+        let path = glob::normalize(path);
+        if !lock || agent == HUMAN {
+            return Ok(EditCheck::default());
+        }
+        let covered = query_leases(
+            &self.conn,
+            "holder = ?1 AND expires_at > ?2 AND resource LIKE 'path:%'",
+            params![agent, self.now()],
+        )?
+        .iter()
+        .any(|l| glob::matches(&l.resource["path:".len()..], &path));
+        if covered {
+            return Ok(EditCheck::default());
+        }
+        let resource = format!("path:{path}");
+        let args = LeaseArgs {
+            resource: resource.clone(),
+            exclusive: true,
+            ttl_secs: None,
+        };
+        match self.lease(agent, args) {
+            Ok(_) => Ok(EditCheck {
+                blocked: None,
+                locked: Some(resource),
+            }),
+            Err(Error::Conflict(_)) => Ok(EditCheck::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     // ---- views -------------------------------------------------------------
 
     /// What a starting session needs to know. Records its session id.
@@ -912,6 +1098,7 @@ fn agent_row(r: &Row) -> rusqlite::Result<Agent> {
         status: r.get(7)?,
         last_seen_at: r.get(8)?,
         pid: r.get(9)?,
+        paused_until: r.get(10)?,
     })
 }
 

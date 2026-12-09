@@ -18,6 +18,9 @@ pub struct Server {
     agent: Option<String>,
     home: PathBuf,
     client: Option<Client>,
+    /// False for a plugin server in a session that does not join: it then
+    /// offers no tools, so it costs the session nothing.
+    joined: bool,
 }
 
 impl Server {
@@ -26,6 +29,16 @@ impl Server {
             agent,
             home,
             client: None,
+            joined: true,
+        }
+    }
+
+    /// The server the Claude Code plugin starts in every session.
+    pub fn plugin(identity: Option<String>, home: PathBuf) -> Self {
+        let joined = identity.is_some();
+        Self {
+            joined,
+            ..Self::new(identity, home)
         }
     }
 
@@ -67,12 +80,13 @@ impl Server {
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "switchboard", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Coordinate with other agents and the human: check `inbox`, \
-                        take work with `tasks_ready` and `claim`, `lease` files before editing \
-                        shared areas, and call `done` after opening a pull request. Never merge.",
+                        take work with `tasks_ready` and `claim`, `lease` a directory to reserve \
+                        an area (files you edit are locked for you), and call `done` after opening a pull request. Never merge.",
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
+            "tools/list" if self.joined => json!({ "tools": tools() }),
+            "tools/list" => json!({ "tools": [] }),
             "tools/call" => self.call_tool(&msg["params"]),
             _ => {
                 return Some(rpc_error(
@@ -149,7 +163,7 @@ pub fn tools() -> Vec<Value> {
     let kind = json!({
         "type": "string",
         "enum": ["info", "question", "needs_decision", "blocked", "failed", "done"],
-        "description": "Default info. needs_decision, blocked, failed and done push to the human's phone",
+        "description": "Default info: read when the recipient next works; it does not wake an idle agent. Use question (or ack) when you need them to act. needs_decision, blocked, failed and done push to the human's phone",
     });
     let refs =
         json!({ "description": "Paths, task ids, commit shas, PR urls: references, not payloads" });

@@ -484,6 +484,64 @@ fn failed_agent_frees_its_work() {
 }
 
 #[test]
+fn usage_limit_pauses_an_agent_until_reset() {
+    let mut db = Db::new("pause");
+    let t = db.ok("human", "file_task", json!({"title": "long job"}));
+    db.ok("a1", "claim", json!({"id": t["id"]}));
+    db.ok("a1", "lease", json!({"resource": "path:src/**"}));
+    // No session yet: nothing to resume, so it cannot be paused.
+    db.store.set_agent_pid("a1", Some(4242)).unwrap();
+    assert!(
+        !db.store
+            .pause_agent("a1", Some(4242), 1_700_009_000)
+            .unwrap()
+    );
+    db.ok(
+        "a1",
+        "set_status",
+        json!({"status": "active", "session_id": "s1"}),
+    );
+
+    assert!(
+        !db.store
+            .pause_agent("a1", Some(1111), 1_700_009_000)
+            .unwrap(),
+        "stale pid"
+    );
+    assert!(
+        db.store
+            .pause_agent("a1", Some(4242), 1_700_009_000)
+            .unwrap()
+    );
+    assert!(
+        !db.store.pause_agent("a1", None, 1_700_009_000).unwrap(),
+        "only once"
+    );
+    let a = db.store.agent("a1").unwrap();
+    assert_eq!(
+        (a.status.as_str(), a.pid, a.paused_until),
+        ("idle", None, Some(1_700_009_000))
+    );
+    // Its task waits for it; its leases do not.
+    assert_eq!(
+        db.ok("human", "task_show", json!({"id": t["id"]}))["assignee"],
+        "a1"
+    );
+    db.ok("a2", "lease", json!({"resource": "path:src/lib.rs"}));
+    assert!(
+        db.store.take_new_messages().is_empty(),
+        "the daemon reports pauses"
+    );
+
+    db.store.wake("a1").unwrap();
+    let a = db.store.agent("a1").unwrap();
+    assert_eq!((a.status.as_str(), a.paused_until), ("active", None));
+    // An idle agent the limit stopped mid-turn pauses too.
+    db.ok("a1", "set_status", json!({"status": "idle"}));
+    assert!(db.store.pause_agent("a1", None, 1_700_020_000).unwrap());
+}
+
+#[test]
 fn reaped_agents_leave_status() {
     let mut db = Db::new("reap");
     let t = db.ok("human", "file_task", json!({"title": "small fix"}));
@@ -618,4 +676,119 @@ fn prune_keeps_mail_still_owed_an_ack() {
     );
     // Nothing left to prune.
     assert_eq!(db.store.prune(30).unwrap().messages, 0);
+}
+
+#[test]
+fn first_edit_locks_the_file() {
+    let mut db = Db::new("edit");
+    let edit = |db: &mut Db, who: &str, path: &str, lock: bool| {
+        db.ok(who, "edit", json!({"path": path, "lock": lock}))
+    };
+    let held = |db: &mut Db| -> Vec<String> {
+        db.ok("human", "lease_list", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                format!(
+                    "{} {}",
+                    l["holder"].as_str().unwrap(),
+                    l["resource"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+
+    // First edit takes the file; a second edit by the same agent adds nothing.
+    assert_eq!(
+        edit(&mut db, "a1", "./src/parser.rs", true)["locked"],
+        "path:src/parser.rs"
+    );
+    assert_eq!(
+        edit(&mut db, "a1", "src/parser.rs", true)["locked"],
+        Value::Null
+    );
+    // Another agent is blocked, and takes nothing.
+    let other = edit(&mut db, "a2", "src/parser.rs", true);
+    assert_eq!(other["blocked"]["holder"], "a1");
+    assert_eq!(held(&mut db), ["a1 path:src/parser.rs"]);
+
+    // Shared files (lock: false) are never locked.
+    assert_eq!(
+        edit(&mut db, "a2", "Cargo.lock", false),
+        json!({"blocked": null, "locked": null})
+    );
+    // A file under the agent's own directory lease needs no lock of its own.
+    db.ok("a2", "lease", json!({"resource": "path:docs/**"}));
+    assert_eq!(
+        edit(&mut db, "a2", "docs/guide.md", true)["locked"],
+        Value::Null
+    );
+    // Someone's shared lease admits edits, so nothing is locked over it.
+    db.ok(
+        "a3",
+        "lease",
+        json!({"resource": "path:web/**", "exclusive": false}),
+    );
+    assert_eq!(
+        edit(&mut db, "a1", "web/app.ts", true),
+        json!({"blocked": null, "locked": null})
+    );
+    // The human is never blocked and never locks.
+    assert_eq!(
+        edit(&mut db, "human", "src/parser.rs", true),
+        json!({"blocked": null, "locked": null})
+    );
+
+    // Auto-locks are ordinary leases: `done`-style release frees the file.
+    db.ok("a1", "release", json!({}));
+    assert_eq!(
+        edit(&mut db, "a2", "src/parser.rs", true)["locked"],
+        "path:src/parser.rs"
+    );
+}
+
+#[test]
+fn attach_and_detach() {
+    let mut db = Db::new("attach");
+    // An agent with no session yet cannot be attached to.
+    db.ok("a1", "set_status", json!({"status": "active"}));
+    assert!(
+        db.err("human", "agent_attach", json!({"name": "a1"}))
+            .contains("no session")
+    );
+
+    let task = db.ok("human", "file_task", json!({"title": "t"}))["id"].clone();
+    db.ok(
+        "human",
+        "spawn_prepare",
+        json!({"name": "a2", "harness": "claude-code", "task_id": task, "worktree_root": "/w"}),
+    );
+    db.ok("human", "agent_pid", json!({"name": "a2", "pid": 4242}));
+    db.ok("a2", "session_context", json!({"session_id": "sess-2"}));
+    // Attaching hands back the headless process to stop, and leaves the
+    // agent active with no process, so the watchdog leaves it alone.
+    assert_eq!(
+        db.ok("human", "agent_attach", json!({"name": "a2"})),
+        json!(4242)
+    );
+    let a2 = db.ok("human", "agent_show", json!({"name": "a2"}));
+    assert_eq!(
+        (a2["status"].as_str(), a2["pid"].as_i64()),
+        (Some("active"), None)
+    );
+    // Detaching makes it idle again, so mail resumes it headlessly.
+    db.ok("human", "agent_detach", json!({"name": "a2"}));
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a2"}))["status"],
+        "idle"
+    );
+    // A detach after mail already resumed it (it has a process) changes nothing.
+    db.ok("human", "agent_pid", json!({"name": "a2", "pid": 7}));
+    db.ok("a2", "session_context", json!({"session_id": "sess-2"}));
+    db.ok("human", "agent_detach", json!({"name": "a2"}));
+    assert_eq!(
+        db.ok("human", "agent_show", json!({"name": "a2"}))["status"],
+        "active"
+    );
 }

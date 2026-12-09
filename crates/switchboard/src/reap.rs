@@ -1,4 +1,4 @@
-//! `switchboard reap`: clean up after finished agents.
+//! `switchboard clean` (formerly `reap`): clean up after finished agents.
 //!
 //! An agent is reaped when nothing of its work would be lost: its branch is
 //! merged into the base (by ancestry, or as a merged pull request for squash
@@ -49,14 +49,16 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
     let status: Status = client.get("status", Value::Null)?;
     let base = match &o.base {
         Some(b) => b.clone(),
-        None => main_branch()?,
+        None => crate::config::Config::current()?
+            .base_branch()
+            .context("could not tell the base branch; pass --base")?,
     };
 
     let mut agents: Vec<&Agent> = Vec::new();
     for name in &o.agents {
         match status.agents.iter().find(|a| &a.name == name) {
             Some(a) => agents.push(a),
-            None => println!("{name}: not found (or already reaped)"),
+            None => println!("{name}: not found (or already cleaned up)"),
         }
     }
     if o.agents.is_empty() {
@@ -93,7 +95,7 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
         }
         if !reasons.is_empty() && !o.force {
             println!(
-                "kept   {}: {} (--force reaps anyway)",
+                "kept   {}: {} (--force cleans it up anyway)",
                 a.name,
                 reasons.join("; ")
             );
@@ -127,7 +129,11 @@ pub fn run(home: &Path, o: Options) -> Result<()> {
         };
         println!(
             "{} {} ({why}): {}",
-            if o.dry_run { "would reap" } else { "reaped" },
+            if o.dry_run {
+                "would clean up"
+            } else {
+                "cleaned up"
+            },
             a.name,
             if done.is_empty() {
                 "nothing on disk".into()
@@ -153,15 +159,6 @@ fn busy(status: &Status, a: &Agent) -> Option<String> {
         .map(|t| format!("#{}", t.id))
         .collect();
     (!held.is_empty()).then(|| format!("{} and still holds {}", a.status, held.join(", ")))
-}
-
-/// The branch checked out in the repository's main worktree.
-fn main_branch() -> Result<String> {
-    paths::git(
-        Some(&paths::main_checkout()?),
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .context("could not tell the base branch; pass --base")
 }
 
 fn branch_exists(branch: &str) -> bool {

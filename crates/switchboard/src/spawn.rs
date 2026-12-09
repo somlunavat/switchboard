@@ -9,6 +9,7 @@ use switchboard_core::HUMAN;
 use switchboard_core::model::{Agent, Task};
 
 use crate::client::Client;
+use crate::config::Config;
 use crate::deps::{self, Shared};
 use crate::harness::{self, Launch, Permissions, Saved};
 use crate::paths;
@@ -16,7 +17,8 @@ use crate::paths;
 pub struct Options {
     pub task: String,
     pub name: Option<String>,
-    pub base: String,
+    /// Commit or branch to start from (default: the config's base, else HEAD).
+    pub base: Option<String>,
     pub harness: String,
     pub interactive: bool,
     /// Permission presets: auto, none, edit, git, gh, test.
@@ -29,7 +31,7 @@ pub struct Options {
 
 /// How an agent can deliver its work, decided from the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Publish {
+pub enum Publish {
     /// A remote and an authenticated gh: push and open a pull request.
     PullRequest,
     /// A remote but no gh: push the branch; the human opens the PR.
@@ -39,7 +41,7 @@ enum Publish {
 }
 
 impl Publish {
-    fn detect() -> Self {
+    pub fn detect() -> Self {
         let has_remote = paths::git(None, &["remote"]).is_ok_and(|r| !r.is_empty());
         if !has_remote {
             return Self::Local;
@@ -58,8 +60,21 @@ impl Publish {
 }
 
 /// Expand `--allow` presets for a worktree. `auto` means edit, git, the
-/// project's test tools, and gh when pull requests are possible.
-fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Permissions> {
+/// project's test tools, and gh when pull requests are possible. The test
+/// tools always include the program of the configured `test` command:
+/// agents are told to run it, and headless they cannot ask to.
+fn permissions(
+    allow: &[String],
+    worktree: &Path,
+    publish: Publish,
+    test: Option<&str>,
+) -> Result<Permissions> {
+    let mut tools: Vec<String> = test.and_then(program).into_iter().collect();
+    for t in test_tools(worktree) {
+        if !tools.iter().any(|x| x == t) {
+            tools.push(t.to_owned());
+        }
+    }
     let mut p = Permissions::default();
     let mut add = |c: &str| {
         if !p.commands.iter().any(|x| x == c) {
@@ -73,11 +88,11 @@ fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Pe
             "edit" => edit = true,
             "git" => add("git"),
             "gh" => add("gh"),
-            "test" => test_tools(worktree).iter().for_each(|c| add(c)),
+            "test" => tools.iter().for_each(|c| add(c)),
             "auto" => {
                 edit = true;
                 add("git");
-                test_tools(worktree).iter().for_each(|c| add(c));
+                tools.iter().for_each(|c| add(c));
                 if publish == Publish::PullRequest {
                     add("gh");
                 }
@@ -89,6 +104,16 @@ fn permissions(allow: &[String], worktree: &Path, publish: Publish) -> Result<Pe
     }
     p.edit = edit;
     Ok(p)
+}
+
+/// The program a shell command runs: its first word after any `VAR=value`
+/// assignments. None for commands too complex to name one program.
+fn program(command: &str) -> Option<String> {
+    let first = command
+        .split_whitespace()
+        .find(|w| !(w.contains('=') && !w.starts_with('=')))?;
+    let shell_syntax = |c: char| "|&;<>()$`'\"\\*?[]{}".contains(c);
+    (!first.chars().any(shell_syntax)).then(|| first.to_owned())
 }
 
 /// Build and test commands for the project in `dir`, from its manifests.
@@ -172,8 +197,20 @@ fn start(
         .as_deref()
         .context("agent has no worktree")?;
     let branch = agent.branch.as_deref().context("agent has no branch")?;
-    paths::git(None, &["worktree", "add", "-b", branch, wt, &o.base])
+    let config = Config::current()?;
+    let base = o
+        .base
+        .as_deref()
+        .or(config.base.as_deref())
+        .unwrap_or("HEAD");
+    paths::git(None, &["worktree", "add", "-b", branch, wt, base])
         .with_context(|| format!("could not create worktree {wt}"))?;
+    if let Err(e) = prepare(home, agent, Path::new(wt), &config) {
+        // Leave nothing half-made behind: the task goes back via spawn_abort.
+        let _ = paths::git(None, &["worktree", "remove", "--force", wt]);
+        let _ = paths::git(None, &["branch", "-D", branch]);
+        return Err(e);
+    }
     harness.install_hooks(Path::new(wt))?;
     let shared = if o.fresh_deps {
         Vec::new()
@@ -183,11 +220,11 @@ fn start(
     let publish = Publish::detect();
     let saved = Saved {
         args: o.args.clone(),
-        permissions: permissions(&o.allow, Path::new(wt), publish)?,
+        permissions: permissions(&o.allow, Path::new(wt), publish, config.test.as_deref())?,
     };
     harness::save(home, &agent.name, &saved)?;
 
-    let prompt = prompt(agent, task, branch, publish);
+    let prompt = prompt(agent, task, branch, publish, config.test.as_deref());
     let launch = Launch {
         home,
         agent,
@@ -233,6 +270,37 @@ fn start(
     Ok(())
 }
 
+/// Run the config's setup command in a new worktree, output to the agent's
+/// log, so the agent starts with dependencies in place.
+fn prepare(home: &Path, agent: &Agent, wt: &Path, config: &Config) -> Result<()> {
+    let Some(setup) = &config.setup else {
+        return Ok(());
+    };
+    let log = harness::log_path(home, &agent.name);
+    std::fs::create_dir_all(log.parent().context("log has no parent")?)?;
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)?;
+    let started = std::time::Instant::now();
+    let status = std::process::Command::new("sh")
+        .args(["-c", setup])
+        .current_dir(wt)
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .status()
+        .with_context(|| format!("could not run setup `{setup}`"))?;
+    if !status.success() {
+        bail!("setup `{setup}` failed ({status}); see {}", log.display());
+    }
+    println!(
+        "  setup:    {setup} ({:.1}s)",
+        started.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
 fn describe(p: &Permissions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if p.edit {
@@ -246,7 +314,13 @@ fn describe(p: &Permissions) -> String {
     }
 }
 
-fn prompt(agent: &Agent, task: &Task, branch: &str, publish: Publish) -> String {
+fn prompt(
+    agent: &Agent,
+    task: &Task,
+    branch: &str,
+    publish: Publish,
+    test: Option<&str>,
+) -> String {
     let mut p = format!(
         "You are {}, one of several coding agents working in parallel. \
          Your task is #{}: {}\n",
@@ -257,9 +331,14 @@ fn prompt(agent: &Agent, task: &Task, branch: &str, publish: Publish) -> String 
     }
     p.push_str(&format!(
         "\nYou work in your own git worktree on branch `{branch}`. Coordinate through the \
-         switchboard MCP tools: lease paths before editing shared areas, message other agents \
-         or `human` when you need something, and file_task for work you discover.\n\n"
+         switchboard MCP tools: files you edit are locked for you, so lease a directory \
+         only to reserve a whole area; message other agents or `human` when you need something, and file_task for work you discover.\n\n"
     ));
+    if let Some(test) = test {
+        p.push_str(&format!(
+            "Before you finish, run `{test}` and make sure it passes; work only lands when it does.\n\n"
+        ));
+    }
     p.push_str(match publish {
         Publish::PullRequest => {
             "When you finish, commit, push your branch and open a pull request with `gh pr \
@@ -301,19 +380,50 @@ mod tests {
     #[test]
     fn auto_permissions_follow_the_repo() {
         let d = dir_with(&["Cargo.toml", "calc.py"]);
-        let p = permissions(&["auto".into()], &d, Publish::PullRequest).unwrap();
+        let p = permissions(&["auto".into()], &d, Publish::PullRequest, None).unwrap();
         assert!(p.edit);
         assert_eq!(
             p.commands,
             ["git", "cargo", "python3", "python", "pytest", "uv", "gh"]
         );
-        let local = permissions(&["auto".into()], &d, Publish::Local).unwrap();
+        let local = permissions(&["auto".into()], &d, Publish::Local, None).unwrap();
         assert!(!local.commands.contains(&"gh".to_owned()));
         assert_eq!(
-            permissions(&["none".into()], &d, Publish::Local).unwrap(),
+            permissions(&["none".into()], &d, Publish::Local, None).unwrap(),
             Permissions::default()
         );
-        assert!(permissions(&["root".into()], &d, Publish::Local).is_err());
+        assert!(permissions(&["root".into()], &d, Publish::Local, None).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_configured_test_command_is_always_allowed() {
+        // Python code only below the root, as in a package with tests/:
+        // the manifest heuristics find nothing, the test command does.
+        let d = dir_with(&["README.md"]);
+        let test = "python3 -m unittest discover -s tests -q";
+        let p = permissions(&["auto".into()], &d, Publish::Local, Some(test)).unwrap();
+        assert_eq!(p.commands, ["git", "python3"]);
+        let p = permissions(&["test".into()], &d, Publish::Local, Some(test)).unwrap();
+        assert_eq!(p.commands, ["python3"]);
+        assert!(
+            permissions(&["git".into()], &d, Publish::Local, Some(test))
+                .unwrap()
+                .commands
+                .iter()
+                .all(|c| c == "git"),
+            "only auto and test add it"
+        );
+        assert_eq!(
+            program("CI=1 RUST_LOG=warn cargo test").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            program("./scripts/check.sh --fast").as_deref(),
+            Some("./scripts/check.sh")
+        );
+        assert_eq!(program("$(npm bin)/jest"), None);
+        assert_eq!(program(""), None);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -326,11 +436,14 @@ mod tests {
         let task: Task = serde_json::from_value(json!({"id": 3, "created_at": 0, "updated_at": 0,
             "title": "t", "status": "claimed", "filed_by": "human"}))
         .unwrap();
-        let p = |m| prompt(&agent, &task, "switchboard/agent-1", m);
+        let p = |m| prompt(&agent, &task, "switchboard/agent-1", m, None);
         assert!(p(Publish::PullRequest).contains("`gh pr create`"));
         assert!(
             p(Publish::Local).contains("no git remote") && p(Publish::Local).contains("commit sha")
         );
         assert!(p(Publish::Push).contains("the human will"));
+        assert!(!p(Publish::Local).contains("Before you finish"));
+        let with_test = prompt(&agent, &task, "b", Publish::Local, Some("cargo test"));
+        assert!(with_test.contains("run `cargo test` and make sure it passes"));
     }
 }

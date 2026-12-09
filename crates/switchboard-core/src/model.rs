@@ -117,6 +117,21 @@ pub struct Agent {
     /// The harness process switchboard started for this agent, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i64>,
+    /// Stopped by the usage limit: resumes on its own at this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<i64>,
+}
+
+impl Agent {
+    /// The status to show people: `paused` for an idle agent waiting out
+    /// the usage limit.
+    pub fn state(&self) -> &'static str {
+        if self.paused_until.is_some() {
+            "paused"
+        } else {
+            self.status.as_str()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +363,30 @@ pub struct MarkReadArgs {
 #[serde(deny_unknown_fields)]
 pub struct PathArgs {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdsArgs {
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditArgs {
+    pub path: String,
+    /// Lock the file for the editor if nobody holds it.
+    #[serde(default)]
+    pub lock: bool,
+}
+
+/// Outcome of an agent's intent to edit a file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct EditCheck {
+    /// Another agent's exclusive lease covering the file.
+    pub blocked: Option<Lease>,
+    /// The lease just taken on the file for the editor.
+    pub locked: Option<String>,
 }
 
 fn default_true() -> bool {

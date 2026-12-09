@@ -1,16 +1,25 @@
 //! switchboard: one binary, one SQLite file, one MCP server for coordinating
 //! parallel coding agents.
 
+mod account;
+mod activity;
+mod attach;
 mod cli;
 mod client;
+mod config;
+mod conflicts;
 mod daemon;
 mod deps;
+mod doctor;
 mod harness;
 mod hooks;
+mod land;
 mod lean;
 mod mcp;
 mod notify;
 mod paths;
+mod plan;
+mod plugin;
 mod reap;
 mod spawn;
 mod tui;
@@ -41,7 +50,14 @@ struct Cli {
         value_name = "AGENT"
     )]
     agent: Option<String>,
+    /// Without a command, opens the dashboard.
     #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+/// A parsed command line, with the default command filled in.
+struct Invocation {
+    agent: Option<String>,
     cmd: Cmd,
 }
 
@@ -54,10 +70,28 @@ enum Cmd {
         stop: bool,
     },
     /// Serve the agent tools over stdio MCP.
-    Mcp,
+    Mcp {
+        /// Started by the Claude Code plugin: serve only sessions that join.
+        #[arg(long, hide = true)]
+        plugin: bool,
+    },
     /// Handle a Claude Code hook event (called by Claude Code).
     #[command(hide = true)]
-    Hook { event: hooks::Event },
+    Hook {
+        event: hooks::Event,
+        /// Called from the Claude Code plugin rather than from hooks spawn wrote.
+        #[arg(long)]
+        plugin: bool,
+    },
+    /// Set up this repository: detect settings, write .switchboard.toml and
+    /// check that agents can run.
+    Init {
+        /// Rewrite an existing .switchboard.toml.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check that agents can run here, and say how to fix what is wrong.
+    Doctor,
     /// Write Claude Code hook config into a project's .claude/settings.local.json.
     InstallHooks {
         /// Project directory (default: current directory).
@@ -70,9 +104,10 @@ enum Cmd {
         /// Agent name (default: agent-<n>).
         #[arg(long)]
         name: Option<String>,
-        /// Commit or branch the worktree starts from.
-        #[arg(long, default_value = "HEAD")]
-        base: String,
+        /// Commit or branch the worktree starts from (default: the config's
+        /// base, else HEAD).
+        #[arg(long)]
+        base: Option<String>,
         #[arg(long, default_value = "claude-code")]
         harness: String,
         /// Run attached to this terminal instead of headless in the background.
@@ -98,31 +133,69 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MailCmd>,
     },
-    /// Take, release and list leases (default: list).
-    Lease {
+    /// Take, release and list locks on files and ports (default: list).
+    #[command(alias = "lease")]
+    Lock {
         #[command(subcommand)]
-        cmd: Option<LeaseCmd>,
+        cmd: Option<LockCmd>,
     },
-    /// Agents, open tasks, leases and recent events.
+    /// Agents, open tasks, locks and recent events.
     Status,
     /// Clean up finished agents whose work is merged: remove the worktree
     /// and branch, archive the log, and drop them from status.
-    Reap {
+    #[command(alias = "reap")]
+    Clean {
         /// Only these agents (default: every agent not active or mid-task).
         agents: Vec<String>,
         /// Branch the work must be merged into (default: the main worktree's).
         #[arg(long)]
         base: Option<String>,
-        /// Reap unmerged or dirty agents too. Unmerged branches are kept.
+        /// Clean up unmerged or dirty agents too. Unmerged branches are kept.
         #[arg(long)]
         force: bool,
-        /// Show what would be reaped without changing anything.
+        /// Show what would be cleaned up without changing anything.
         #[arg(long, short = 'n')]
         dry_run: bool,
     },
     /// Live terminal dashboard: watch agents, read and answer mail, file and
     /// spawn tasks.
     Ui,
+    /// Split a goal into tasks with Claude, then on approval queue them:
+    /// agents start on each as it becomes ready, up to max_agents at once.
+    Plan {
+        goal: String,
+        /// Queue the plan without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Extra arguments for claude, after `--` (e.g. -- --model opus).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Land finished agents' work on the base branch, dependencies first:
+    /// rebase, run the test command, then fast-forward the base (no remote)
+    /// or push for the pull request. Failures go back to the agent.
+    Land {
+        /// Only these agents (default: every finished agent with commits).
+        agents: Vec<String>,
+        /// Also merge the pull requests with gh.
+        #[arg(long)]
+        merge: bool,
+        /// Show the order and what would happen, changing nothing.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+    },
+    /// Take over an agent's session in a new terminal (tmux or Terminal);
+    /// quitting it there hands the agent back.
+    Attach { agent: String },
+    /// Hand an attached agent back (run for you when its terminal session ends).
+    Detach { agent: String },
+    /// Show what an agent has been doing: its messages and tool calls.
+    Logs {
+        agent: String,
+        /// Keep printing as the agent works.
+        #[arg(long, short)]
+        follow: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -137,7 +210,13 @@ enum TaskCmd {
         /// Task ids that must be done first.
         #[arg(long = "depends-on", short = 'd', num_args = 1..)]
         depends_on: Vec<i64>,
+        /// Queue it: the daemon starts an agent on it once it is ready and
+        /// fewer than max_agents are working.
+        #[arg(long, short)]
+        queue: bool,
     },
+    /// Queue open tasks for the scheduler.
+    Queue { ids: Vec<i64> },
     /// List tasks (default: everything not done).
     List {
         #[arg(long)]
@@ -182,10 +261,10 @@ enum MailCmd {
 }
 
 #[derive(Subcommand)]
-enum LeaseCmd {
-    /// Active leases.
+enum LockCmd {
+    /// Locks held now.
     List,
-    /// Take or renew a lease (path:<glob> or port:<n>).
+    /// Take or renew a lock on path:<glob> or port:<n>.
     Take {
         resource: String,
         #[arg(long)]
@@ -193,24 +272,54 @@ enum LeaseCmd {
         #[arg(long, default_value_t = 1800)]
         ttl: i64,
     },
-    /// Release one lease, or all of yours.
+    /// Release one lock, or all of yours.
     Release { resource: Option<String> },
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let Cli { agent, cmd } = Cli::parse();
+    let cmd = match cmd {
+        Some(cmd) => cmd,
+        None if std::io::stdout().is_terminal() => Cmd::Ui,
+        None => {
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            return ExitCode::SUCCESS;
+        }
+    };
+    let cli = Invocation { agent, cmd };
     // Hooks fail open: a broken coordinator must not wedge an agent.
-    if let Cmd::Hook { event } = cli.cmd {
-        if let Err(e) = hooks::run(event) {
+    if let Cmd::Hook { event, plugin } = cli.cmd {
+        if let Err(e) = hooks::run(event, plugin) {
             eprintln!("switchboard hook: {e:#}");
         }
         return ExitCode::SUCCESS;
     }
     if matches!(
         cli.cmd,
-        Cmd::Task(_) | Cmd::Mail { .. } | Cmd::Lease { .. } | Cmd::Status | Cmd::Reap { .. }
+        Cmd::Task(_)
+            | Cmd::Mail { .. }
+            | Cmd::Lock { .. }
+            | Cmd::Status
+            | Cmd::Clean { .. }
+            | Cmd::Doctor
+            | Cmd::Logs { .. }
     ) {
         default_sigpipe();
+    }
+    // The plugin's server starts in every Claude Code session, git
+    // repository or not; outside one it serves no tools rather than failing.
+    if let Cmd::Mcp { plugin: true } = cli.cmd {
+        let (identity, home) = match paths::home() {
+            Ok(home) => (plugin::identity(), home),
+            Err(_) => (None, PathBuf::new()),
+        };
+        return match mcp::Server::plugin(identity, home).serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("switchboard: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -224,7 +333,7 @@ fn main() -> ExitCode {
 /// Rust ignores SIGPIPE, so printing into a closed pipe (`| head`,
 /// `| grep -q`) panics. Commands that only print get the default back and
 /// exit quietly like other Unix tools. The daemon, MCP server, hooks,
-/// dashboard and spawn keep ignoring it: they write to sockets and pipes
+/// dashboard, spawn, plan, land and attach keep ignoring it: they write to sockets and pipes
 /// whose readers may go away, and must handle that as an error.
 fn default_sigpipe() {
     unsafe extern "C" {
@@ -237,15 +346,17 @@ fn default_sigpipe() {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Invocation) -> Result<()> {
     let home = paths::home()?;
     let me = cli.agent.clone().unwrap_or_else(|| HUMAN.to_owned());
     let connect = || Client::connect(&home, &me);
     match cli.cmd {
-        Cmd::Hook { .. } => unreachable!("handled in main"),
         Cmd::Daemon { stop: false } => daemon::run(&home),
         Cmd::Daemon { stop: true } => stop_daemon(&home),
-        Cmd::Mcp => mcp::Server::new(cli.agent, home).serve(),
+        Cmd::Init { force } => doctor::init(&home, force),
+        Cmd::Doctor => doctor::doctor(&home),
+        Cmd::Hook { .. } | Cmd::Mcp { plugin: true } => unreachable!("handled in main"),
+        Cmd::Mcp { plugin: false } => mcp::Server::new(cli.agent, home).serve(),
         Cmd::InstallHooks { dir } => {
             let dir = match dir {
                 Some(d) => d,
@@ -289,12 +400,20 @@ fn run(cli: Cli) -> Result<()> {
                     body,
                     parent,
                     depends_on,
+                    queue,
                 } => {
-                    let t = c.get(
+                    let t: switchboard_core::model::Task = c.get(
                         "file_task",
                         json!({ "title": title, "body": body, "parent_id": parent, "depends_on": depends_on }),
                     )?;
+                    if queue {
+                        c.call("task_queue", json!({ "ids": [t.id] }))?;
+                    }
                     cli::print_task(&t);
+                }
+                TaskCmd::Queue { ids } => {
+                    let n: usize = c.get("task_queue", json!({ "ids": ids }))?;
+                    println!("queued {n} task(s)");
                 }
                 TaskCmd::List { status, ready, all } => {
                     let tasks: Vec<_> = c.get(
@@ -341,11 +460,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Lease { cmd } => {
+        Cmd::Lock { cmd } => {
             let mut c = connect()?;
-            match cmd.unwrap_or(LeaseCmd::List) {
-                LeaseCmd::List => cli::print_leases(&c.get::<Vec<_>>("lease_list", Value::Null)?),
-                LeaseCmd::Take {
+            match cmd.unwrap_or(LockCmd::List) {
+                LockCmd::List => cli::print_leases(&c.get::<Vec<_>>("lease_list", Value::Null)?),
+                LockCmd::Take {
                     resource,
                     shared,
                     ttl,
@@ -356,14 +475,14 @@ fn run(cli: Cli) -> Result<()> {
                     )?;
                     cli::print_leases(&[l]);
                 }
-                LeaseCmd::Release { resource } => {
+                LockCmd::Release { resource } => {
                     let r = c.call("release", json!({ "resource": resource }))?;
                     println!("released {}", r["released"]);
                 }
             }
             Ok(())
         }
-        Cmd::Reap {
+        Cmd::Clean {
             agents,
             base,
             force,
@@ -381,11 +500,75 @@ fn run(cli: Cli) -> Result<()> {
             if !std::io::stdout().is_terminal() {
                 anyhow::bail!("switchboard ui needs a terminal; use switchboard status instead");
             }
+            // Start the daemon if needed; the dashboard then reattaches on
+            // its own if it restarts.
+            connect()?;
             tui::run(&home, &me)
         }
         Cmd::Status => {
-            cli::print_status(&connect()?.get("status", Value::Null)?);
+            let status: switchboard_core::model::Status = connect()?.get("status", Value::Null)?;
+            let usages: std::collections::HashMap<
+                String,
+                (std::time::SystemTime, activity::Usage),
+            > = status
+                .agents
+                .iter()
+                .map(|a| {
+                    let log = harness::log_path(&home, &a.name);
+                    let at = std::fs::metadata(&log)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (a.name.clone(), (at, activity::usage(&log)))
+                })
+                .collect();
+            let window = activity::window(&usages.values().copied().collect::<Vec<_>>());
+            cli::print_status(
+                &status,
+                |agent| usages.get(agent).map(|u| u.1).filter(|u| u.runs > 0),
+                window,
+            );
             Ok(())
+        }
+        Cmd::Plan { goal, yes, args } => {
+            plan::run(&mut connect()?, &plan::Options { goal, yes, args })
+        }
+        Cmd::Land {
+            agents,
+            merge,
+            dry_run,
+        } => land::run(
+            &mut connect()?,
+            &land::Options {
+                agents,
+                merge,
+                dry_run,
+            },
+        ),
+        Cmd::Attach { agent } => {
+            let mut c = connect()?;
+            let opened = attach::attach(&home, &agent, |op, a| c.get(op, a))?;
+            println!("{agent}: {opened}");
+            Ok(())
+        }
+        Cmd::Detach { agent } => {
+            connect()?.call("agent_detach", json!({ "name": agent }))?;
+            println!("{agent} is back under switchboard; mail resumes it");
+            Ok(())
+        }
+        Cmd::Logs { agent, follow } => {
+            let status: switchboard_core::model::Status = connect()?.get("status", Value::Null)?;
+            let worktree = status
+                .agents
+                .iter()
+                .find(|a| a.name == agent)
+                .and_then(|a| a.worktree_path.clone());
+            let log = harness::log_path(&home, &agent);
+            activity::print(
+                &log,
+                worktree.as_deref(),
+                follow,
+                &mut std::io::stdout().lock(),
+            )
         }
     }
 }

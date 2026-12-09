@@ -93,6 +93,57 @@ pub fn resume(home: &Path, agent: &Agent, prompt: &str) -> Result<Child> {
     )
 }
 
+/// A shell command that resumes `agent`'s session interactively, with its
+/// hooks, tools and permissions, and hands it back with `switchboard
+/// detach` when the human quits.
+pub fn attach_command(home: &Path, agent: &Agent) -> Result<String> {
+    if agent.harness != "claude-code" {
+        bail!("attach supports claude-code agents only");
+    }
+    let session = agent
+        .session_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("agent `{}` has no saved session", agent.name))?;
+    let saved = load(home, &agent.name);
+    let mut cmd = ClaudeCode.command(&Launch {
+        home,
+        agent,
+        prompt: "",
+        args: &saved.args,
+        permissions: &saved.permissions,
+        interactive: true,
+    })?;
+    cmd.args(["--resume", session]);
+    let mut line = String::new();
+    if let Some(dir) = cmd.get_current_dir() {
+        line.push_str(&format!(
+            "cd {} && ",
+            shell_quote(&dir.display().to_string())
+        ));
+    }
+    line.push_str("env");
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v {
+            line.push_str(&format!(
+                " {}={}",
+                k.to_string_lossy(),
+                shell_quote(&v.to_string_lossy())
+            ));
+        }
+    }
+    for part in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+        line.push(' ');
+        line.push_str(&shell_quote(&part.to_string_lossy()));
+    }
+    line.push_str(&format!(
+        "; SWITCHBOARD_HOME={} {} detach {}",
+        shell_quote(&home.display().to_string()),
+        shell_quote(&exe()?),
+        shell_quote(&agent.name)
+    ));
+    Ok(line)
+}
+
 /// Environment for an agent's harness process.
 pub fn agent_env(home: &Path, agent: &Agent, headless: bool) -> Vec<(String, String)> {
     let mut env_vars = vec![
@@ -165,6 +216,13 @@ fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<Child> {
     let log = log_path(home, agent);
     fs::create_dir_all(log.parent().expect("has parent"))?;
     let out = OpenOptions::new().create(true).append(true).open(&log)?;
+    // SAFETY: the hook only calls fcntl and close, which are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            close_inherited_fds();
+            Ok(())
+        });
+    }
     cmd.stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out)
@@ -173,11 +231,38 @@ fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<Child> {
         .with_context(|| format!("failed to start {:?}", cmd.get_program()))
 }
 
+/// In a child about to exec: close every descriptor above stderr that is
+/// not close-on-exec. Those can only be pipe ends another thread created
+/// while this child forked (pipes cannot be made close-on-exec atomically
+/// on macOS). An agent runs for hours; holding the write end of, say, a
+/// `git` call's output would keep that call, and the daemon thread waiting
+/// on it, from ever finishing.
+fn close_inherited_fds() {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn close(fd: i32) -> i32;
+        fn getdtablesize() -> i32;
+    }
+    const F_GETFD: i32 = 1;
+    const FD_CLOEXEC: i32 = 1;
+    // SAFETY: plain syscalls on descriptor numbers; a closed or invalid
+    // descriptor only makes fcntl fail.
+    unsafe {
+        let max = getdtablesize().clamp(0, 65_536);
+        for fd in 3..max {
+            let flags = fcntl(fd, F_GETFD);
+            if flags >= 0 && flags & FD_CLOEXEC == 0 {
+                close(fd);
+            }
+        }
+    }
+}
+
 // ---- Claude Code -------------------------------------------------------------
 
 pub struct ClaudeCode;
 
-const HOOK_EVENTS: &[(&str, Option<&str>, &str, Option<u64>)] = &[
+pub const HOOK_EVENTS: &[(&str, Option<&str>, &str, Option<u64>)] = &[
     ("SessionStart", None, "session-start", None),
     ("PostToolUse", Some("*"), "post-tool-use", None),
     (
@@ -225,13 +310,14 @@ impl Harness for ClaudeCode {
             cmd.arg(l.prompt);
             return Err(cmd.exec()).context("failed to exec claude");
         }
-        cmd.args(["-p", l.prompt]);
+        cmd.args(["-p", l.prompt]).args(headless_flags(l.args));
         spawn_detached(cmd, l.home, &l.agent.name).map(Some)
     }
 
     fn resume(&self, l: &Launch, session_id: &str) -> Result<Child> {
         let mut cmd = self.command(l)?;
-        cmd.args(["--resume", session_id, "-p", l.prompt]);
+        cmd.args(["--resume", session_id, "-p", l.prompt])
+            .args(headless_flags(l.args));
         spawn_detached(cmd, l.home, &l.agent.name)
     }
 
@@ -276,6 +362,25 @@ impl Harness for ClaudeCode {
     }
 }
 
+/// Flags for headless runs. They log stream-json events, which `activity`
+/// reads, unless the user chose an output format. They keep per-machine
+/// details (the worktree path, git status) out of the system prompt, so
+/// agents in different worktrees share its prompt cache rather than each
+/// writing their own; `SWITCHBOARD_SHARED_CACHE=0` turns that off.
+fn headless_flags(extra: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !extra.iter().any(|a| a.starts_with("--output-format")) {
+        out.extend(["--output-format", "stream-json", "--verbose"]);
+    }
+    if env::var("SWITCHBOARD_SHARED_CACHE").map_or(true, |v| v != "0") {
+        out.push(SHARED_CACHE_FLAG);
+    }
+    out
+}
+
+/// Claude Code's flag for a system prompt that is the same in every worktree.
+pub const SHARED_CACHE_FLAG: &str = "--exclude-dynamic-system-prompt-sections";
+
 /// Claude Code flags for `p`: one `--allowedTools` list (the switchboard
 /// tools plus each command), the deny list, and acceptEdits unless the
 /// caller chose a permission mode.
@@ -288,6 +393,19 @@ fn claude_permissions(p: &Permissions, extra: &[String]) -> Vec<String> {
         out.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
     }
     out
+}
+
+/// Whether `dir`'s .claude/settings.local.json already runs switchboard hooks.
+pub fn hooks_installed(dir: &Path) -> bool {
+    let Ok(raw) = fs::read(dir.join(".claude").join("settings.local.json")) else {
+        return false;
+    };
+    let settings: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    settings["hooks"].as_object().is_some_and(|h| {
+        h.values()
+            .flat_map(|l| l.as_array().into_iter().flatten())
+            .any(is_switchboard_entry)
+    })
 }
 
 fn is_switchboard_entry(entry: &Value) -> bool {
@@ -335,6 +453,39 @@ fn exclude_from_git(dir: &Path, pattern: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_do_not_keep_leaked_pipe_ends() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        // A pipe whose write end leaked into the child: not close-on-exec,
+        // as when another thread forks between pipe() and setting the flag.
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_SETFD: i32 = 2;
+        assert_eq!(unsafe { fcntl(writer.as_raw_fd(), F_SETFD, 0) }, 0);
+        let home = std::env::temp_dir().join(format!("sb-fds-{}", std::process::id()));
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let mut child = spawn_detached(cmd, &home, "agent-1").unwrap();
+        drop(writer);
+        // EOF at once: the long-lived child does not hold the write end.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            tx.send(reader.read_to_end(&mut buf).map(|_| ())).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            got.is_ok(),
+            "the agent process kept the leaked pipe end open"
+        );
+    }
 
     #[test]
     fn claude_flags_from_permissions() {
