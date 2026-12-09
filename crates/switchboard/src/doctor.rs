@@ -134,6 +134,15 @@ fn detect(repo: &Path) -> Config {
         .is_ok_and(|m| m.lines().any(|l| l.starts_with("test:")))
     {
         Some("make test".to_owned())
+    } else if fs::read_dir(repo.join("tests")).is_ok_and(|d| {
+        d.flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("test_") && n.ends_with(".py")
+        })
+    }) {
+        // Python with no packaging: the standard library's runner.
+        Some("python3 -m unittest discover -s tests -q".to_owned())
     } else {
         None
     };
@@ -383,7 +392,9 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         for (f, body) in files {
-            fs::write(d.join(f), body).unwrap();
+            let path = d.join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
         }
         d
     }
@@ -414,6 +425,12 @@ mod tests {
                 Some("uv run pytest"),
                 Some("uv sync"),
             ),
+            (
+                &[("tests/test_slug.py", ""), ("README.md", "")],
+                Some("python3 -m unittest discover -s tests -q"),
+                None,
+            ),
+            (&[("tests/fixture.txt", "")], None, None),
         ];
         for (files, test, setup) in cases {
             let d = repo(files);
