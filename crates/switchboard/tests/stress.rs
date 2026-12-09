@@ -19,6 +19,19 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_switchboard");
 
+/// Spawns one child at a time. Many threads spawn here, and a pipe cannot be
+/// made close-on-exec atomically on macOS: a child forked by one thread
+/// could inherit another's pipe end and hold it open, so a hook never sees
+/// the end of its input.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn(cmd: &mut Command) -> Child {
+    let _one_at_a_time = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn().unwrap()
+}
+
 fn env_num(key: &str, default: usize) -> usize {
     std::env::var(key)
         .ok()
@@ -89,15 +102,14 @@ impl Home {
         extra: &[(&str, &str)],
     ) -> (Duration, String) {
         let started = Instant::now();
-        let mut child = self
-            .cmd(Some(agent))
-            .args(["hook", event])
-            .envs(extra.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn(
+            self.cmd(Some(agent))
+                .args(["hook", event])
+                .envs(extra.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         child
             .stdin
             .take()
@@ -131,14 +143,13 @@ struct Mcp {
 
 impl Mcp {
     fn start(home: &Home, agent: &str) -> Self {
-        let mut child = home
-            .cmd(Some(agent))
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+        let mut child = spawn(
+            home.cmd(Some(agent))
+                .arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        );
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut m = Self {

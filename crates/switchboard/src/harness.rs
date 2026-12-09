@@ -216,12 +216,46 @@ fn spawn_detached(mut cmd: Command, home: &Path, agent: &str) -> Result<Child> {
     let log = log_path(home, agent);
     fs::create_dir_all(log.parent().expect("has parent"))?;
     let out = OpenOptions::new().create(true).append(true).open(&log)?;
+    // SAFETY: the hook only calls fcntl and close, which are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            close_inherited_fds();
+            Ok(())
+        });
+    }
     cmd.stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out)
         .process_group(0)
         .spawn()
         .with_context(|| format!("failed to start {:?}", cmd.get_program()))
+}
+
+/// In a child about to exec: close every descriptor above stderr that is
+/// not close-on-exec. Those can only be pipe ends another thread created
+/// while this child forked (pipes cannot be made close-on-exec atomically
+/// on macOS). An agent runs for hours; holding the write end of, say, a
+/// `git` call's output would keep that call, and the daemon thread waiting
+/// on it, from ever finishing.
+fn close_inherited_fds() {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn close(fd: i32) -> i32;
+        fn getdtablesize() -> i32;
+    }
+    const F_GETFD: i32 = 1;
+    const FD_CLOEXEC: i32 = 1;
+    // SAFETY: plain syscalls on descriptor numbers; a closed or invalid
+    // descriptor only makes fcntl fail.
+    unsafe {
+        let max = getdtablesize().clamp(0, 65_536);
+        for fd in 3..max {
+            let flags = fcntl(fd, F_GETFD);
+            if flags >= 0 && flags & FD_CLOEXEC == 0 {
+                close(fd);
+            }
+        }
+    }
 }
 
 // ---- Claude Code -------------------------------------------------------------
@@ -419,6 +453,39 @@ fn exclude_from_git(dir: &Path, pattern: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_do_not_keep_leaked_pipe_ends() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        // A pipe whose write end leaked into the child: not close-on-exec,
+        // as when another thread forks between pipe() and setting the flag.
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_SETFD: i32 = 2;
+        assert_eq!(unsafe { fcntl(writer.as_raw_fd(), F_SETFD, 0) }, 0);
+        let home = std::env::temp_dir().join(format!("sb-fds-{}", std::process::id()));
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let mut child = spawn_detached(cmd, &home, "agent-1").unwrap();
+        drop(writer);
+        // EOF at once: the long-lived child does not hold the write end.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            tx.send(reader.read_to_end(&mut buf).map(|_| ())).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            got.is_ok(),
+            "the agent process kept the leaked pipe end open"
+        );
+    }
 
     #[test]
     fn claude_flags_from_permissions() {
