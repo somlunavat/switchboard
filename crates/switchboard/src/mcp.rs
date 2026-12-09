@@ -80,8 +80,8 @@ impl Server {
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "switchboard", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Coordinate with other agents and the human: check `inbox`, \
-                        take work with `tasks_ready` and `claim`, `lease` files before editing \
-                        shared areas, and call `done` after opening a pull request. Never merge.",
+                        take work with `tasks_ready` and `claim`, `lease` a directory to reserve \
+                        an area (files you edit are locked for you), and call `done` after opening a pull request. Never merge.",
                 })
             }
             "ping" => json!({}),

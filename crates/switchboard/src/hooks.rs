@@ -12,10 +12,11 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Result;
 use clap::ValueEnum;
 use serde_json::{Value, json};
-use switchboard_core::model::{InboxEntry, Lease, Message, SessionContext};
+use switchboard_core::model::{EditCheck, InboxEntry, Lease, Message, SessionContext};
 use switchboard_core::{MAX_BODY_CHARS, utc_hhmm};
 
 use crate::client::Client;
+use crate::config::Config;
 use crate::paths;
 
 /// Default Stop-hook wait for headless agents; the hook timeout is 600s.
@@ -142,8 +143,10 @@ fn pre_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
     let Some(rel) = repo_relative(Path::new(file), cwd.as_deref()) else {
         return Ok(None);
     };
-    let lease: Option<Lease> = client.get("check_edit", json!({ "path": rel }))?;
-    Ok(lease.map(|l| {
+    // A broken config must not stop edits: fall back to the default list.
+    let lock = !Config::current().unwrap_or_default().is_shared(&rel);
+    let check: EditCheck = client.get("edit", json!({ "path": rel, "lock": lock }))?;
+    Ok(check.blocked.map(|l| {
         json!({ "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",

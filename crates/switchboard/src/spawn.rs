@@ -308,8 +308,8 @@ fn prompt(
     }
     p.push_str(&format!(
         "\nYou work in your own git worktree on branch `{branch}`. Coordinate through the \
-         switchboard MCP tools: lease paths before editing shared areas, message other agents \
-         or `human` when you need something, and file_task for work you discover.\n\n"
+         switchboard MCP tools: files you edit are locked for you, so lease a directory \
+         only to reserve a whole area; message other agents or `human` when you need something, and file_task for work you discover.\n\n"
     ));
     if let Some(test) = test {
         p.push_str(&format!(
