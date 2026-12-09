@@ -51,6 +51,7 @@ impl Home {
         c.env("SWITCHBOARD_HOME", &self.dir)
             .env("SWITCHBOARD_PLAN", "api")
             .env("SWITCHBOARD_WAKE_DELAY_SECS", "0")
+            .env("SWITCHBOARD_START_STAGGER_SECS", "0")
             .env_remove("SWITCHBOARD_AGENT")
             .env_remove("SWITCHBOARD_HEADLESS")
             .env_remove("SWITCHBOARD_WORKTREE")

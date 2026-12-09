@@ -47,6 +47,10 @@ pub struct Config {
     /// (see `account::Plan::default_max_agents`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_agents: Option<usize>,
+    /// Bash output longer than this many lines reaches agents cut to its
+    /// start and end. Default 200; 0 keeps everything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_lines: Option<usize>,
     pub locks: Locks,
     pub budget: Budget,
 }
@@ -99,6 +103,11 @@ impl Config {
         Self::load(&crate::paths::main_checkout()?)
     }
 
+    /// The line limit on Bash output agents see; 0 means none.
+    pub fn max_output_lines(&self) -> usize {
+        self.max_output_lines.unwrap_or(200)
+    }
+
     /// Most agents to run at once: `max_agents`, else the plan's default.
     pub fn max_agents(&self) -> usize {
         self.max_agents
@@ -137,6 +146,10 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let c: Self = toml::from_str(text)?;
         anyhow::ensure!(c.max_agents != Some(0), "max_agents must be at least 1");
+        anyhow::ensure!(
+            c.max_output_lines.is_none_or(|n| n == 0 || n >= 50),
+            "max_output_lines must be 0 (no limit) or at least 50"
+        );
         if let Some(b) = c.budget.per_agent_usd {
             anyhow::ensure!(b > 0.0, "budget.per_agent_usd must be positive");
         }
@@ -167,6 +180,11 @@ impl Config {
         match self.max_agents {
             Some(n) => s.push_str(&format!("max_agents = {n}\n\n")),
             None => s.push_str("# max_agents = 3\n\n"),
+        }
+        s.push_str("# Long command output reaches agents cut to its start and end (0: never).\n");
+        match self.max_output_lines {
+            Some(n) => s.push_str(&format!("max_output_lines = {n}\n\n")),
+            None => s.push_str("# max_output_lines = 200\n\n"),
         }
         s.push_str("[locks]\n# Never locked automatically when an agent edits them.\nshared = [\n");
         for g in &self.locks.shared {
