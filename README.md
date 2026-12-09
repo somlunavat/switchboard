@@ -69,6 +69,10 @@ kept, with the reason. Untracked caches such as `__pycache__` and
 `node_modules` don't count as changes. `--force` reaps them anyway, but an
 unmerged branch is always kept.
 
+Once a day, starting when the daemon starts, switchboard deletes events and mail older than
+`SWITCHBOARD_RETENTION_DAYS` (30 by default; `0` keeps everything). Mail
+still waiting for an ack is kept, and so are all tasks.
+
 ## Dashboard
 
 `switchboard ui` is a live view of the same state in your terminal: agents,
