@@ -78,6 +78,14 @@ pushes are always denied. With a remote, agents open a pull request, or only
 push if `gh` is missing. Without a remote, they commit locally. Anything after
 `--` goes straight to the harness.
 
+Every call an agent makes re-sends its whole context, so agents start lean.
+They get only the coding tools (Bash, Read, Edit, Write, Glob, Grep; pass
+`-- --tools …` for others, such as WebSearch) and switchboard's own tools,
+not your MCP connectors, plugins, skills, user settings or auto-memory. The
+model set in your Claude Code settings still applies, and
+`SWITCHBOARD_USER_SETTINGS=1` gives agents your full setup. An agent that
+depends on other tasks starts from their finished branches.
+
 A gitignored `node_modules` in your checkout is cloned into each new worktree,
 so agents can run tests without installing first. The clone is copy-on-write
 (APFS, or reflink on Btrfs and XFS), so it takes no extra disk and an
@@ -216,7 +224,9 @@ Agents' tools call them leases; the human CLI calls them locks.
 
 ## Claude Code hooks
 
-- **SessionStart** injects the agent's identity, branch, task, locks and unread mail.
+- **SessionStart** injects the agent's identity, branch, task, locks and
+  unread mail. A spawned agent's first start gets only locks and mail: its
+  prompt already says the rest.
 - **PostToolUse** adds a one-line notice when new mail arrives. It also renews
   the agent's locks once less than half their length remains. An agent that
   goes idle, finishes or fails stops renewing, so its locks expire.
@@ -225,7 +235,11 @@ Agents' tools call them leases; the human CLI calls them locks.
   agent gets the first quarter and the last three quarters of that, with a
   note to rerun through `grep`, `head` or `tail` for the rest. Every later
   turn re-reads earlier tool output, so a long test log otherwise costs again
-  on each one. Your own sessions are never trimmed.
+  on each one. Output of commands that print files (`cat`, `head`, `sed`) is
+  never cut, nor are your own sessions. After a headless agent calls `done`
+  with no mail waiting, it goes idle and its session ends at once, rather than
+  writing a summary nobody reads; mail resumes it with the mail in its
+  prompt.
 - **PreToolUse** locks a file for the agent the first time it edits it, so
   two agents can't change the same file without knowing. It denies edits
   under a path another agent holds exclusively, and names the holder. Files

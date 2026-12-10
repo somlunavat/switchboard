@@ -81,7 +81,7 @@ impl Server {
                     "serverInfo": { "name": "switchboard", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Coordinate with other agents and the human: check `inbox`, \
                         take work with `tasks_ready` and `claim`, `lease` a directory to reserve \
-                        an area (files you edit are locked for you), and call `done` after opening a pull request. Never merge.",
+                        an area (files you edit are locked for you), and call `done` when your work is delivered.",
                 })
             }
             "ping" => json!({}),
@@ -103,7 +103,11 @@ impl Server {
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
         match self.forward(name, args) {
-            Ok(v) => {
+            Ok(mut v) => {
+                // The agent knows its task: echo only its id.
+                if name == "done" {
+                    v["task"] = v["task"]["id"].clone();
+                }
                 let me = self.agent.as_deref().unwrap_or_default();
                 let text = crate::lean::lean(v, me, unix_now()).to_string();
                 json!({ "content": [{ "type": "text", "text": text }] })
@@ -264,7 +268,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "done",
-            "Mark your task done, release your leases and notify its filer. Open a PR first; never merge.",
+            "Mark your task done, release your leases and notify its filer. Call it last: your session ends.",
             json!({
                 "task_id": { "type": "integer", "description": "Defaults to your claimed task" },
                 "summary": body, "refs": refs,

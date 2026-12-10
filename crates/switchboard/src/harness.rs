@@ -311,6 +311,7 @@ impl Harness for ClaudeCode {
             return Err(cmd.exec()).context("failed to exec claude");
         }
         cmd.args(["-p", l.prompt]).args(headless_flags(l.args));
+        headless_env(&mut cmd);
         spawn_detached(cmd, l.home, &l.agent.name).map(Some)
     }
 
@@ -318,6 +319,7 @@ impl Harness for ClaudeCode {
         let mut cmd = self.command(l)?;
         cmd.args(["--resume", session_id, "-p", l.prompt])
             .args(headless_flags(l.args));
+        headless_env(&mut cmd);
         spawn_detached(cmd, l.home, &l.agent.name)
     }
 
@@ -380,8 +382,23 @@ fn headless_flags(extra: &[String]) -> Vec<String> {
     if env::var("SWITCHBOARD_SHARED_CACHE").map_or(true, |v| v != "0") {
         out.push(SHARED_CACHE_FLAG.to_owned());
     }
+    if !has("--tools") {
+        out.extend(["--tools".to_owned(), AGENT_TOOLS.to_owned()]);
+    }
     out.extend(isolation_flags(extra));
     out
+}
+
+/// The built-in tools a headless agent gets: what coding needs. Claude
+/// Code's other two dozen (scheduling, notifications, worktrees, web) put
+/// their schemas into every call, and with them present it defers MCP tools
+/// behind ToolSearch, costing a call before `done`. `-- --tools …` overrides.
+pub const AGENT_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep";
+
+/// Environment for headless agents: no auto-memory, whose instructions and
+/// index ride along on every call and which a one-task agent never uses.
+fn headless_env(cmd: &mut Command) {
+    cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 }
 
 /// Flags that keep the user's own Claude Code setup out of a headless run

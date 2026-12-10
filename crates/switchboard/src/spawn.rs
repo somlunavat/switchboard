@@ -412,32 +412,37 @@ fn prompt(
         p.push_str(&format!("\n{}\n", task.body));
     }
     p.push_str(&format!(
-        "\nYou work in your own git worktree on branch `{branch}`. Coordinate through the \
-         switchboard MCP tools: files you edit are locked for you, so lease a directory \
-         only to reserve a whole area; message other agents or `human` when you need something, and file_task for work you discover.\n\n"
+        "\nYou work in your own git worktree on branch `{branch}`; files you edit are locked \
+         for you. Use the switchboard tools only when you need someone (`send` to another \
+         agent or `human`) or find other work (`file_task`). Read what you need in as few \
+         calls as you can.\n\n"
     ));
+    // One command to check and deliver, then `done`, which ends the session.
+    let check = test.map_or(String::new(), |t| format!("`{t}` && "));
+    let finish = match publish {
+        Publish::PullRequest => format!(
+            "When you finish, deliver in one Bash command: {check}`git add` your files, commit, \
+             push and `gh pr create` (never merge). Then call `done` with a one-line summary \
+             and the PR URL in refs."
+        ),
+        Publish::Push => format!(
+            "When you finish, deliver in one Bash command: {check}`git add` your files, commit \
+             and push your branch (`gh` is not available, so do not open a pull request; the \
+             human will). Then call `done` with a one-line summary and the branch in refs."
+        ),
+        Publish::Local => format!(
+            "This repository has no git remote: do not push or open a pull request. When you \
+             finish, in one Bash command: {check}`git add` your files and commit. Then call \
+             `done` with a one-line summary and the commit sha in refs."
+        ),
+    };
+    p.push_str(&finish);
     if let Some(test) = test {
         p.push_str(&format!(
-            "Before you finish, run `{test}` and make sure it passes; work only lands when it does.\n\n"
+            " Work lands only when `{test}` passes, so run `{test}` and make sure it passes first."
         ));
     }
-    p.push_str(match publish {
-        Publish::PullRequest => {
-            "When you finish, commit, push your branch and open a pull request with `gh pr \
-             create` (never merge it), then call `done` with a short summary and the PR URL \
-             in refs."
-        }
-        Publish::Push => {
-            "When you finish, commit and push your branch (`gh` is not available, so do not \
-             open a pull request; the human will), then call `done` with a short summary and \
-             the branch name in refs."
-        }
-        Publish::Local => {
-            "This repository has no git remote, so do not push or open a pull request, and \
-             do not report that as a blocker. When you finish, commit on your branch and call \
-             `done` with a short summary and the commit sha in refs."
-        }
-    });
+    p.push_str(" `done` ends your session: write nothing after it.");
     p
 }
 
@@ -524,8 +529,12 @@ mod tests {
             p(Publish::Local).contains("no git remote") && p(Publish::Local).contains("commit sha")
         );
         assert!(p(Publish::Push).contains("the human will"));
-        assert!(!p(Publish::Local).contains("Before you finish"));
+        assert!(!p(Publish::Local).contains("&&"));
         let with_test = prompt(&agent, &task, "b", Publish::Local, Some("cargo test"));
+        assert!(
+            with_test.contains("`cargo test` && `git add`"),
+            "{with_test}"
+        );
         assert!(with_test.contains("run `cargo test` and make sure it passes"));
     }
 }

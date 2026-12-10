@@ -279,6 +279,13 @@ impl Shared {
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&agent.name)
                     .unwrap_or_default();
+                // Hand over the mail itself, read, so the agent acts on it
+                // at once rather than spending calls fetching it.
+                let unread = shared
+                    .lock()
+                    .new_mail(&agent.name, true)
+                    .unwrap_or_default();
+                let mail = if unread.is_empty() { mail } else { unread };
                 shared.resume(&agent, &wake_prompt(&mail));
             });
         }
@@ -752,14 +759,7 @@ fn wakes(msg: &Message) -> bool {
 
 /// What a woken agent is told: the mail it was woken for.
 fn wake_prompt(mail: &[Message]) -> String {
-    let list: Vec<String> = mail
-        .iter()
-        .map(|m| format!("#{} from `{}`: \"{}\"", m.id, m.from_agent, m.subject))
-        .collect();
-    format!(
-        "switchboard: new mail {}. Call `inbox` and handle it.",
-        list.join("; ")
-    )
+    crate::hooks::mail_in_full("switchboard: new mail for you. Handle it.\n", mail)
 }
 
 fn unix_now() -> i64 {
