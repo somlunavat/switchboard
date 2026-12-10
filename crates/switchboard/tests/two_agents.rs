@@ -344,6 +344,8 @@ fn done_notifies_the_human() {
     );
     assert_eq!(r[0].1[0]["title"], "ship parser");
     assert_eq!(r[3].1["released"], 1);
+    // The agent knows its task: `done` echoes only the id.
+    assert_eq!(r[3].1["task"], 1, "{}", r[3].1);
     let inbox = env.cli(&["mail"]);
     assert!(
         inbox.contains("Done: #1 ship parser") && inbox.contains("[done]"),
@@ -1700,10 +1702,17 @@ fn idle_agents_wake_for_mail_that_needs_them_in_one_run() {
     let all = runs_now();
     assert_eq!(all.matches("==run==").count(), 2, "{all}");
     let resume = all.rsplit("==run==").next().unwrap();
-    // The earlier FYI is not named, but is in the inbox it is told to read.
-    for part in ["which port?", "also update the docs", "Call `inbox`"] {
+    // The mail comes in full, the earlier FYI included, so the agent
+    // needn't spend calls fetching it; and it is marked read.
+    for part in ["which port?", "also update the docs", "fyi: renamed util"] {
         assert!(resume.contains(part), "{part} missing from {resume}");
     }
+    let inbox = env.mcp("agent-1", &[("inbox", json!({}))]);
+    assert!(
+        !inbox[0].1.to_string().contains("which port?"),
+        "{}",
+        inbox[0].1
+    );
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1964,4 +1973,62 @@ fn a_dependent_task_starts_from_its_dependencies_work() {
     );
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_headless_agent_ends_its_session_once_done() {
+    let env = Env::new("end-on-done");
+    env.cli(&["task", "add", "ship parser", "-b", "Parse the config file."]);
+    env.mcp("agent-1", &[("claim", json!({"id": 1}))]);
+    let headless = [("SWITCHBOARD_HEADLESS", "1")];
+
+    // A first start adds nothing the spawn prompt already says; a resumed
+    // session hears its task again.
+    let start = |source: &str| {
+        env.hook(
+            "agent-1",
+            "session-start",
+            json!({"session_id": "s1", "source": source}),
+            &headless,
+        )
+    };
+    assert!(start("startup").is_none());
+    let resumed = start("resume").unwrap().to_string();
+    assert!(resumed.contains("Parse the config file."), "{resumed}");
+
+    let after_done = || {
+        env.hook(
+            "agent-1",
+            "post-tool-use",
+            json!({"session_id": "s1", "tool_name": "mcp__switchboard__done",
+                   "tool_input": {}, "tool_response": [{"type": "text", "text": "{}"}]}),
+            &headless,
+        )
+    };
+    // Mail waiting: the agent keeps going and hears about it.
+    env.cli(&["mail", "send", "agent-1", "one more thing"]);
+    let v = after_done().unwrap();
+    assert_ne!(v["continue"], false, "{v}");
+    assert!(v.to_string().contains("one more thing"), "{v}");
+    // No mail: the session ends and the agent is idle, ready to be woken.
+    let v = after_done().unwrap();
+    assert_eq!(v["continue"], false, "{v}");
+    let status = env.cli(&["status"]);
+    assert!(status.contains("agent-1      idle"), "{status}");
+    // Other tools, or a session the human runs, never end like this.
+    let bash = env.hook(
+        "agent-1",
+        "post-tool-use",
+        json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"},
+               "tool_response": {"stdout": "", "stderr": ""}}),
+        &headless,
+    );
+    assert!(bash.is_none(), "{bash:?}");
+    let interactive = env.hook(
+        "agent-1",
+        "post-tool-use",
+        json!({"session_id": "s1", "tool_name": "mcp__switchboard__done", "tool_response": []}),
+        &[],
+    );
+    assert!(interactive.is_none(), "{interactive:?}");
 }

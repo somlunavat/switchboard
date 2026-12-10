@@ -72,6 +72,22 @@ fn session_start(
         "session_context",
         json!({ "session_id": input["session_id"].as_str() }),
     )?;
+    // A spawned agent's prompt already says who it is, its branch and its
+    // task: on its first start, add only what the prompt can't know.
+    // Resumed and compacted sessions get everything again.
+    let first_start = !lead
+        && env::var("SWITCHBOARD_HEADLESS").is_ok_and(|v| v == "1")
+        && input["source"] == "startup";
+    if first_start {
+        let mut lines = Vec::new();
+        if !ctx.leases.is_empty() {
+            lines.push(format!("Leases you hold: {}", lease_list(&ctx.leases)));
+        }
+        if !ctx.unread.is_empty() {
+            lines.push(format!("Unread mail: {}", mail_list(&ctx.unread)));
+        }
+        return Ok((!lines.is_empty()).then(|| context("SessionStart", lines.join("\n"))));
+    }
     let mut lines = vec![if lead {
         format!(
             "You are `{agent}`, the human's session; coding agents work here in parallel. \
@@ -81,7 +97,7 @@ fn session_start(
     } else {
         format!(
             "You are agent `{agent}`, coordinated by switchboard: use its MCP tools to \
-             talk to other agents and the human. Open pull requests; never merge them."
+             talk to other agents and the human."
         )
     }];
     if let Some(a) = &ctx.agent
@@ -128,6 +144,22 @@ fn post_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
             "switchboard: new mail: {summary}. Call `read` to open it."
         ));
     }
+    // A headless agent that reported `done` with no mail waiting is
+    // finished: go idle now, as the Stop hook would, and end the session
+    // rather than spend a call on a closing summary. Mail wakes it later.
+    if mail.is_empty()
+        && input["tool_name"] == "mcp__switchboard__done"
+        && env::var("SWITCHBOARD_HEADLESS").is_ok_and(|v| v == "1")
+        && !tool_failed(&input["tool_response"])
+    {
+        client.call(
+            "set_status",
+            json!({ "status": "idle", "session_id": input["session_id"].as_str() }),
+        )?;
+        return Ok(Some(
+            json!({ "continue": false, "stopReason": "switchboard: task done" }),
+        ));
+    }
     // Only agents switchboard started: the human's own sessions see all.
     if env::var_os("SWITCHBOARD_WORKTREE").is_some()
         && let Some(trimmed) = trim_bash_output(input)
@@ -138,6 +170,11 @@ fn post_tool_use(client: &mut Client, input: &Value) -> Result<Option<Value>> {
         (out.as_object().is_some_and(|o| o.len() > 1))
             .then(|| json!({ "hookSpecificOutput": out })),
     )
+}
+
+/// Whether an MCP tool's response is an error result.
+fn tool_failed(response: &Value) -> bool {
+    response["isError"] == true
 }
 
 /// Output longer than this many characters is cut even when its lines fit:
@@ -151,7 +188,7 @@ const MIN_TRIM_LINES: usize = 50;
 /// None if nothing needs cutting. Every agent turn re-reads what earlier
 /// tools returned, so a 5,000-line test log costs on every later turn.
 fn trim_bash_output(input: &Value) -> Option<Value> {
-    if input["tool_name"] != "Bash" {
+    if input["tool_name"] != "Bash" || prints_files(input["tool_input"]["command"].as_str()) {
         return None;
     }
     let response = input["tool_response"].as_object()?;
@@ -181,6 +218,18 @@ fn trim_bash_output(input: &Value) -> Option<Value> {
         }
     }
     changed.then_some(Value::Object(out))
+}
+
+/// Whether `command` prints files (`cat`, `head`, `sed -n`…): the agent
+/// asked for those lines, and cutting them only makes it ask again.
+fn prints_files(command: Option<&str>) -> bool {
+    let Some(first) = command.and_then(|c| {
+        c.split_whitespace()
+            .find(|w| !(w.contains('=') && !w.starts_with('=')))
+    }) else {
+        return false;
+    };
+    matches!(first, "cat" | "head" | "sed" | "nl" | "bat" | "awk")
 }
 
 /// `text` cut to its first quarter and last three quarters of `max_lines`
@@ -292,8 +341,16 @@ fn stop(
 
 /// Mail in full for the Stop hook's reason, within the hook output cap.
 fn format_mail(mail: &[Message]) -> String {
+    mail_in_full(
+        "switchboard: new mail arrived. Handle it before you stop.\n",
+        mail,
+    )
+}
+
+/// `header`, then each message in full, within the hook output cap.
+pub(crate) fn mail_in_full(header: &str, mail: &[Message]) -> String {
     let budget = MAX_BODY_CHARS - 500;
-    let mut out = String::from("switchboard: new mail arrived. Handle it before you stop.\n");
+    let mut out = String::from(header);
     for (i, m) in mail.iter().enumerate() {
         let mut block = format!(
             "\n#{} from {} [{}] \"{}\"\n{}\n",
@@ -419,6 +476,20 @@ mod tests {
         assert!(out.chars().count() <= MAX_BODY_CHARS);
         assert!(out.contains("More mail: #3"));
         assert!(out.contains("call `ack` with id 1"));
+    }
+
+    #[test]
+    fn printed_files_are_never_trimmed() {
+        assert!(prints_files(Some("cat app/server.py")));
+        assert!(prints_files(Some("LC_ALL=C sed -n 1,400p big.rs")));
+        assert!(!prints_files(Some("cargo test")));
+        assert!(!prints_files(None));
+        let long = (0..500).map(|i| format!("line {i}\n")).collect::<String>();
+        let input = |cmd: &str| {
+            json!({"tool_name": "Bash", "tool_input": {"command": cmd},
+                   "tool_response": {"stdout": long, "stderr": ""}})
+        };
+        assert!(trim_bash_output(&input("cat big.txt")).is_none());
     }
 
     #[test]
