@@ -114,7 +114,10 @@ fn prompt(goal: &str, agents: usize) -> String {
          then split this goal into tasks:\n\n{goal}\n\n\
          Each task must be something one agent can finish and test on its own, touching \
          files the other tasks do not, so the agents do not collide. Make the body \
-         self-contained: the agent sees only its own task. Use depends_on only when a task \
+         self-contained: the agent sees only its own task. Name the files to read and to \
+         change, and the exact names, signatures and behaviour to implement, but do not \
+         restate code the agent can read, and do not ask it to re-read files to confirm. \
+         Use depends_on only when a task \
          truly needs another's code to exist first; prefer tasks that can run at the same \
          time. Use at most {MAX_TASKS} tasks; fewer is better when the goal is small."
     )
