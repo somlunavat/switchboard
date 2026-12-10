@@ -1843,3 +1843,125 @@ fn a_task_whose_agents_keep_crashing_leaves_the_queue() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_dependent_task_starts_from_its_dependencies_work() {
+    let env = Env::new("inherit");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    // A stand-in that records each agent's prompt outside its worktree.
+    let fake = base.join("claude");
+    let prompts = base.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'/\"$(basename \"$PWD\")\"\nexit 0\n",
+            prompts.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "3600")
+            .envs(GIT_IDENTITY)
+            .env("SWITCHBOARD_CONFLICT_SECS", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let finish = |name: &str, file: &str, body: &str| {
+        let wt = worktrees.join(name);
+        std::fs::write(wt.join(file), body).unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", file]);
+        env.mcp(name, &[("done", json!({"summary": "finished"}))]);
+    };
+    // Two finished tasks that don't merge cleanly with each other, one
+    // that does, and a task that depends on all three.
+    run(&["spawn", "add a"]);
+    finish("agent-1", "a.txt", "a\n");
+    run(&["spawn", "add b"]);
+    finish("agent-2", "b.txt", "b\n");
+    run(&["spawn", "edit shared"]);
+    std::fs::write(worktrees.join("agent-1").join("shared.txt"), "ONE\n").unwrap();
+    git(&worktrees.join("agent-1"), &["commit", "-qam", "shared"]);
+    finish("agent-3", "shared.txt", "uno\n");
+    run(&["task", "add", "use them", "-d", "1", "2", "3"]);
+
+    let out = run(&["spawn", "4"]);
+    assert!(
+        out.contains("#1's work") && out.contains("#2's work"),
+        "{out}"
+    );
+    assert!(out.contains("not #3's work"), "{out}");
+    let wt = worktrees.join("agent-4");
+    assert!(wt.join("a.txt").exists() && wt.join("b.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("shared.txt")).unwrap(),
+        "ONE\n"
+    );
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    // The agent runs detached: wait for it to have started.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let prompt = loop {
+        match std::fs::read_to_string(prompts.join("agent-4")) {
+            Ok(p) if p.contains("#4") => break p,
+            _ if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            r => panic!("agent-4 never started: {r:?}"),
+        }
+    };
+    assert!(
+        prompt.contains("already includes the finished work of #1"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("#3 (`switchboard/agent-3`), which could not be merged"),
+        "{prompt}"
+    );
+
+    // Its work lands after theirs, as a straight line on main.
+    finish("agent-4", "d.txt", "d\n");
+    let out = run(&["land", "agent-1", "agent-2", "agent-4"]);
+    assert_eq!(out.matches("landed").count(), 3, "{out}");
+    for f in ["a.txt", "b.txt", "d.txt"] {
+        assert!(repo.join(f).exists(), "{f} not on main");
+    }
+    assert_eq!(
+        git(&repo, &["rev-list", "--merges", "--count", "main"]).trim(),
+        "0"
+    );
+    run(&["daemon", "--stop"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
