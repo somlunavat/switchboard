@@ -51,6 +51,13 @@ pub struct Config {
     /// start and end. Default 200; 0 keeps everything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_lines: Option<usize>,
+    /// Claude model for agents, as `--model` takes it ("sonnet", "opus" or
+    /// a full name). Default: the user's Claude Code setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Claude model for `switchboard plan`. Default: the user's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_model: Option<String>,
     pub locks: Locks,
     pub budget: Budget,
 }
@@ -150,6 +157,13 @@ impl Config {
             c.max_output_lines.is_none_or(|n| n == 0 || n >= 50),
             "max_output_lines must be 0 (no limit) or at least 50"
         );
+        for (key, m) in [("model", &c.model), ("plan_model", &c.plan_model)] {
+            anyhow::ensure!(
+                m.as_deref()
+                    .is_none_or(|m| !m.trim().is_empty() && !m.contains(char::is_whitespace)),
+                "{key} must be a model name such as \"sonnet\""
+            );
+        }
         if let Some(b) = c.budget.per_agent_usd {
             anyhow::ensure!(b > 0.0, "budget.per_agent_usd must be positive");
         }
@@ -186,6 +200,13 @@ impl Config {
             Some(n) => s.push_str(&format!("max_output_lines = {n}\n\n")),
             None => s.push_str("# max_output_lines = 200\n\n"),
         }
+        s.push_str(
+            "# Claude model for agents and for `switchboard plan`, as --model takes it.\n\
+             # Default: your Claude Code setting. `spawn <task> -- --model …` overrides it.\n",
+        );
+        s.push_str(&opt("model", &self.model, "sonnet"));
+        s.push_str(&opt("plan_model", &self.plan_model, "opus"));
+        s.push('\n');
         s.push_str("[locks]\n# Never locked automatically when an agent edits them.\nshared = [\n");
         for g in &self.locks.shared {
             s.push_str(&format!("  {},\n", quote(g)));
@@ -251,6 +272,8 @@ mod tests {
         assert!(Config::parse("max_agent = 3").is_err(), "unknown key");
         assert!(Config::parse("max_agents = 0").is_err());
         assert!(Config::parse("[budget]\nper_agent_usd = -1").is_err());
+        assert!(Config::parse("model = \"\"").is_err());
+        assert!(Config::parse("plan_model = \"claude opus\"").is_err());
     }
 
     #[test]
@@ -258,6 +281,8 @@ mod tests {
         let c = Config {
             base: Some("main".into()),
             test: Some("npm test".into()),
+            model: Some("sonnet".into()),
+            plan_model: Some("claude-opus-5-5".into()),
             budget: Budget {
                 per_agent_usd: Some(2.5),
                 per_agent_tokens: Some(2_000_000),

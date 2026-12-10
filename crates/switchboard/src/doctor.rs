@@ -156,6 +156,18 @@ fn detect(repo: &Path) -> Config {
     }
 }
 
+/// Which models agents and plan will use, and why.
+fn models(c: &Config) -> Check {
+    let (agents, from) = crate::harness::effective_model(c.model.as_deref());
+    let (plan, plan_from) = crate::harness::effective_model(c.plan_model.as_deref());
+    let detail = if (&agents, from) == (&plan, plan_from) {
+        format!("{agents} for agents and plan ({from})")
+    } else {
+        format!("agents: {agents} ({from}); plan: {plan} ({plan_from})")
+    };
+    Check::ok("model", detail)
+}
+
 fn checks(home: &Path) -> Vec<Check> {
     let mut out = Vec::new();
     match paths::main_checkout() {
@@ -186,6 +198,7 @@ fn checks(home: &Path) -> Vec<Check> {
         ),
         Err(e) => Check::fail("config", format!("{e:#}"), format!("fix {}", config::FILE)),
     });
+    out.push(models(&Config::current().unwrap_or_default()));
     out.extend(claude());
     out.push(gh());
     out.push(

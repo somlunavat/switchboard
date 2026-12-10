@@ -422,6 +422,33 @@ pub fn isolation_flags(extra: &[String]) -> Vec<String> {
     out
 }
 
+/// `args` with `--model <model>` added when a model is configured and the
+/// args don't already choose one.
+pub fn with_model(args: &[String], model: Option<&str>) -> Vec<String> {
+    let mut out = args.to_vec();
+    if let Some(m) = model
+        && !args.iter().any(|a| a.starts_with("--model"))
+    {
+        out.extend(["--model".to_owned(), m.to_owned()]);
+    }
+    out
+}
+
+/// The model a headless run switchboard starts will use, and where that
+/// comes from, given the model the project configures.
+pub fn effective_model(configured: Option<&str>) -> (String, &'static str) {
+    if let Some(m) = configured {
+        return (m.to_owned(), ".switchboard.toml");
+    }
+    if let Ok(m) = env::var("ANTHROPIC_MODEL") {
+        return (m, "ANTHROPIC_MODEL");
+    }
+    match user_model() {
+        Some(m) => (m, "your Claude Code settings"),
+        None => ("Claude Code's default".to_owned(), "nothing set"),
+    }
+}
+
 /// The model the user chose in their Claude Code settings, if any.
 fn user_model() -> Option<String> {
     let dir = env::var_os("CLAUDE_CONFIG_DIR")
@@ -527,6 +554,22 @@ mod tests {
                 .iter()
                 .any(|f| f == "--setting-sources" || f == "--model")
         );
+    }
+
+    #[test]
+    fn a_configured_model_yields_to_an_explicit_one() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(with_model(&[], Some("sonnet")), s(&["--model", "sonnet"]));
+        assert_eq!(
+            with_model(&s(&["--model", "opus"]), Some("sonnet")),
+            s(&["--model", "opus"])
+        );
+        assert_eq!(
+            with_model(&s(&["--model=haiku"]), Some("sonnet")),
+            s(&["--model=haiku"])
+        );
+        assert!(with_model(&[], None).is_empty());
+        assert_eq!(effective_model(Some("sonnet")).0, "sonnet");
     }
 
     #[test]

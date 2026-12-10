@@ -40,6 +40,7 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
     let repo = paths::main_checkout()?;
     let config = Config::load(&repo)?;
     eprintln!("planning with Claude Code (reads the repository, changes nothing)…");
+    let args = crate::harness::with_model(&o.args, config.plan_model.as_deref());
     let bin = std::env::var("SWITCHBOARD_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
     let out = Command::new(&bin)
         .current_dir(&repo)
@@ -51,8 +52,8 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
             "--allowedTools",
             "Read,Glob,Grep",
         ])
-        .args(crate::harness::isolation_flags(&o.args))
-        .args(&o.args)
+        .args(crate::harness::isolation_flags(&args))
+        .args(&args)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()

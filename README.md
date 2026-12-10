@@ -36,6 +36,8 @@ base = "main"
 setup = "uv sync"        # runs in each new worktree before its agent starts
 test = "cargo test"      # agents run it before finishing; work lands only when it passes
 max_agents = 3           # default follows your Claude plan: Pro 2, Max 3, Ultra 5
+model = "sonnet"         # agents' model; default: your Claude Code setting
+plan_model = "opus"      # model for `switchboard plan`
 
 [locks]
 shared = ["Cargo.lock", "package.json"]   # never locked automatically
@@ -43,6 +45,10 @@ shared = ["Cargo.lock", "package.json"]   # never locked automatically
 [budget]
 per_agent_tokens = 5000000   # or per_agent_usd = 5.0
 ```
+
+`model` and `plan_model` take whatever `claude --model` does. One agent can
+still use another: `switchboard spawn 3 -- --model opus`. `doctor` shows
+which model agents and plan will use, and where that comes from.
 
 Any command starts the daemon on demand. State lives
 in `.git/switchboard/` of the repository you run it in, and every worktree of

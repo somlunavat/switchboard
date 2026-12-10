@@ -220,7 +220,8 @@ fn start(
     };
     let publish = Publish::detect();
     let saved = Saved {
-        args: o.args.clone(),
+        // Saved, so a resumed agent keeps its model.
+        args: harness::with_model(&o.args, config.model.as_deref()),
         permissions: permissions(&o.allow, Path::new(wt), publish, config.test.as_deref())?,
     };
     harness::save(home, &agent.name, &saved)?;
