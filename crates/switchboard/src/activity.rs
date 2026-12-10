@@ -118,7 +118,7 @@ pub fn short_count(n: u64) -> String {
 /// A result's cost and tokens since the previous result. Newer Claude Code
 /// reports exactly that per model (`model_usage_since_last_result`); older
 /// versions give the run's `total_cost_usd` and `usage`.
-fn result_usage(e: &Value) -> (f64, Tokens) {
+pub fn result_usage(e: &Value) -> (f64, Tokens) {
     let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
     if let Some(models) = e["model_usage_since_last_result"].as_object() {
         let mut cost = 0.0;

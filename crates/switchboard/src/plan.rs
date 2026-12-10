@@ -51,6 +51,7 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
             "--allowedTools",
             "Read,Glob,Grep",
         ])
+        .args(crate::harness::isolation_flags(&o.args))
         .args(&o.args)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -69,7 +70,7 @@ pub fn run(client: &mut Client, o: &Options) -> Result<()> {
     );
     let tasks: Vec<Planned> = serde_json::from_value(reply["structured_output"]["tasks"].clone())?;
     let order = validate(&tasks)?;
-    print_plan(&tasks, &order, reply["total_cost_usd"].as_f64());
+    print_plan(&tasks, &order, &reply);
 
     if !o.yes {
         if !std::io::stdin().is_terminal() {
@@ -163,7 +164,7 @@ pub fn validate(tasks: &[Planned]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-fn print_plan(tasks: &[Planned], order: &[usize], cost: Option<f64>) {
+fn print_plan(tasks: &[Planned], order: &[usize], reply: &Value) {
     let n: HashMap<&str, usize> = order
         .iter()
         .enumerate()
@@ -187,8 +188,12 @@ fn print_plan(tasks: &[Planned], order: &[usize], cost: Option<f64>) {
             println!("      {line}");
         }
     }
-    if let Some(c) = cost {
-        println!("\nplanning cost ${c:.2}");
+    let (usd, tokens) = crate::activity::result_usage(reply);
+    if tokens.total() > 0 {
+        println!(
+            "\nplanning used {} tokens (~${usd:.2} at API prices)",
+            crate::activity::short_count(tokens.total())
+        );
     }
 }
 
