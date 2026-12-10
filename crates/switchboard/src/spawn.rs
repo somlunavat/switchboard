@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 use switchboard_core::HUMAN;
-use switchboard_core::model::{Agent, Task};
+use switchboard_core::model::{Agent, Task, TaskStatus};
 
 use crate::client::Client;
 use crate::config::Config;
@@ -205,6 +205,7 @@ fn start(
         .unwrap_or("HEAD");
     paths::git(None, &["worktree", "add", "-b", branch, wt, base])
         .with_context(|| format!("could not create worktree {wt}"))?;
+    let inherited = inherit_dependencies(client, task, Path::new(wt));
     if let Err(e) = prepare(home, agent, Path::new(wt), &config) {
         // Leave nothing half-made behind: the task goes back via spawn_abort.
         let _ = paths::git(None, &["worktree", "remove", "--force", wt]);
@@ -224,7 +225,8 @@ fn start(
     };
     harness::save(home, &agent.name, &saved)?;
 
-    let prompt = prompt(agent, task, branch, publish, config.test.as_deref());
+    let mut prompt = prompt(agent, task, branch, publish, config.test.as_deref());
+    prompt.push_str(&inherited.note());
     let launch = Launch {
         home,
         agent,
@@ -247,6 +249,12 @@ fn start(
                 Publish::Local => "local commits (no git remote)",
             }
         );
+        for (id, b) in &inherited.merged {
+            println!("  includes: #{id}'s work ({b})");
+        }
+        for (id, b) in &inherited.conflicted {
+            println!("  includes: not #{id}'s work: {b} does not merge cleanly; the agent is told");
+        }
         for s in &shared {
             match s {
                 Shared::Cloned(d) => println!("  deps:     {d} cloned from the main checkout"),
@@ -268,6 +276,80 @@ fn start(
         record(client, child.id())?;
     }
     Ok(())
+}
+
+/// The finished dependencies whose branches a new worktree starts with.
+#[derive(Default)]
+struct Inherited {
+    merged: Vec<(i64, String)>,
+    conflicted: Vec<(i64, String)>,
+}
+
+impl Inherited {
+    /// What the agent is told about the work it starts with.
+    fn note(&self) -> String {
+        let list = |v: &[(i64, String)]| {
+            v.iter()
+                .map(|(id, b)| format!("#{id} (`{b}`)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut p = String::new();
+        if !self.merged.is_empty() {
+            p.push_str(&format!(
+                "\n\nYour branch already includes the finished work of {}, which this task \
+                 depends on: build on it as it is in your worktree.",
+                list(&self.merged)
+            ));
+        }
+        if !self.conflicted.is_empty() {
+            p.push_str(&format!(
+                "\n\nThis task depends on {}, which could not be merged into your branch \
+                 cleanly, so that work is not in your worktree. Read it with \
+                 `git show <branch>:<path>`.",
+                list(&self.conflicted)
+            ));
+        }
+        p
+    }
+}
+
+/// Merge the branches of `task`'s finished dependencies into the new
+/// worktree, so an agent starts from the work it builds on rather than
+/// from a base where that work has not landed yet. A branch that does not
+/// merge cleanly is left out. `land` later rebases onto the base, where
+/// the dependencies' commits have landed first.
+fn inherit_dependencies(client: &mut Client, task: &Task, wt: &Path) -> Inherited {
+    let mut out = Inherited::default();
+    let git = |args: &[&str]| paths::git(Some(wt), args);
+    for &id in &task.depends_on {
+        let Ok(dep) = client.get::<Task>("task_show", json!({ "id": id })) else {
+            continue;
+        };
+        let Some(b) = dep.branch.filter(|_| dep.status == TaskStatus::Done) else {
+            continue;
+        };
+        // Gone (cleaned up after landing), or already in the base.
+        if git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{b}"),
+        ])
+        .is_err()
+            || git(&["merge-base", "--is-ancestor", &b, "HEAD"]).is_ok()
+        {
+            continue;
+        }
+        let msg = format!("Start from #{id}'s work ({b})");
+        if git(&["merge", "--no-edit", "--quiet", "-m", &msg, &b]).is_ok() {
+            out.merged.push((id, b));
+        } else {
+            let _ = git(&["merge", "--abort"]);
+            out.conflicted.push((id, b));
+        }
+    }
+    out
 }
 
 /// Run the config's setup command in a new worktree, output to the agent's

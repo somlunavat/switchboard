@@ -366,16 +366,57 @@ impl Harness for ClaudeCode {
 /// reads, unless the user chose an output format. They keep per-machine
 /// details (the worktree path, git status) out of the system prompt, so
 /// agents in different worktrees share its prompt cache rather than each
-/// writing their own; `SWITCHBOARD_SHARED_CACHE=0` turns that off.
-fn headless_flags(extra: &[String]) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if !extra.iter().any(|a| a.starts_with("--output-format")) {
-        out.extend(["--output-format", "stream-json", "--verbose"]);
+/// writing their own. And they keep the user's own setup out: an agent
+/// gets only switchboard's MCP server and the project's settings, not the
+/// user's connectors, plugins and skills, which put thousands of tokens of
+/// tools into every call (and mail and drives within an agent's reach). The
+/// user's chosen model still applies. SWITCHBOARD_USER_SETTINGS=1 opts out.
+fn headless_flags(extra: &[String]) -> Vec<String> {
+    let has = |flag: &str| extra.iter().any(|a| a.starts_with(flag));
+    let mut out: Vec<String> = Vec::new();
+    if !has("--output-format") {
+        out.extend(["--output-format", "stream-json", "--verbose"].map(String::from));
     }
     if env::var("SWITCHBOARD_SHARED_CACHE").map_or(true, |v| v != "0") {
-        out.push(SHARED_CACHE_FLAG);
+        out.push(SHARED_CACHE_FLAG.to_owned());
+    }
+    out.extend(isolation_flags(extra));
+    out
+}
+
+/// Flags that keep the user's own Claude Code setup out of a headless run
+/// switchboard starts (see `headless_flags`), unless
+/// SWITCHBOARD_USER_SETTINGS=1 or the caller chose setting sources.
+pub fn isolation_flags(extra: &[String]) -> Vec<String> {
+    let has = |flag: &str| extra.iter().any(|a| a.starts_with(flag));
+    let mut out = Vec::new();
+    if env::var("SWITCHBOARD_USER_SETTINGS").map_or(true, |v| v != "1") {
+        out.push("--strict-mcp-config".to_owned());
+        if !has("--setting-sources") {
+            out.extend(["--setting-sources", "project,local"].map(String::from));
+            if !has("--model")
+                && env::var_os("ANTHROPIC_MODEL").is_none()
+                && let Some(model) = user_model()
+            {
+                out.extend(["--model".to_owned(), model]);
+            }
+        }
     }
     out
+}
+
+/// The model the user chose in their Claude Code settings, if any.
+fn user_model() -> Option<String> {
+    let dir = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".claude")))?;
+    model_setting(&fs::read(dir.join("settings.json")).ok()?)
+}
+
+fn model_setting(raw: &[u8]) -> Option<String> {
+    let settings: Value = serde_json::from_slice(raw).ok()?;
+    let model = settings["model"].as_str()?.trim();
+    (!model.is_empty()).then(|| model.to_owned())
 }
 
 /// Claude Code's flag for a system prompt that is the same in every worktree.
@@ -453,6 +494,34 @@ fn exclude_from_git(dir: &Path, pattern: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_agents_get_only_switchboard_and_the_project_settings() {
+        let flags = headless_flags(&[]);
+        let at = |f: &str| flags.iter().position(|x| x == f);
+        assert!(at("--strict-mcp-config").is_some(), "{flags:?}");
+        let i = at("--setting-sources").expect("setting sources");
+        assert_eq!(flags[i + 1], "project,local");
+        // The user's own choices win.
+        let mine = ["--setting-sources".to_owned(), "user".to_owned()];
+        let flags = headless_flags(&mine);
+        assert!(
+            !flags
+                .iter()
+                .any(|f| f == "--setting-sources" || f == "--model")
+        );
+    }
+
+    #[test]
+    fn the_users_model_setting_is_read() {
+        assert_eq!(
+            model_setting(br#"{"model": "opus"}"#).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(model_setting(br#"{"model": " "}"#), None);
+        assert_eq!(model_setting(br#"{"theme": "dark"}"#), None);
+        assert_eq!(model_setting(b"not json"), None);
+    }
 
     #[test]
     fn agents_do_not_keep_leaked_pipe_ends() {
