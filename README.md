@@ -157,6 +157,14 @@ kept, with the reason. Untracked caches such as `__pycache__` and
 `node_modules` don't count as changes. `--force` cleans them up anyway, but an
 unmerged branch is always kept.
 
+What an agent leaves running when its session ends, such as a dev server,
+a file watcher or tests it put in the background, is stopped: SIGTERM, then
+SIGKILL if it is still there 15 seconds later. switchboard finds these by the
+environment agents pass on (`SWITCHBOARD_AGENT` and friends), by the
+session's process group, and by descent from a process it already knows,
+even after it detaches or its parent exits. While an agent is working, its
+processes are left alone.
+
 Once a day, starting when the daemon starts, switchboard deletes events and mail older than
 `SWITCHBOARD_RETENTION_DAYS` (30 by default; `0` keeps everything). Mail
 still waiting for an ack is kept, and so are all tasks.

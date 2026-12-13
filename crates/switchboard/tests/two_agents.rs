@@ -2140,3 +2140,78 @@ fn agents_and_plan_use_the_configured_models() {
     run(&["daemon", "--stop"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Polls `check` for up to `secs` seconds.
+fn eventually(secs: u64, mut check: impl FnMut() -> bool) -> bool {
+    for _ in 0..secs * 4 {
+        if check() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    check()
+}
+
+#[test]
+fn what_an_agent_leaves_running_is_stopped_after_its_session() {
+    let env = Env::new("leftovers");
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(args)
+            .envs(GIT_IDENTITY)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    // A session that starts a "server" in the background, another that
+    // detaches into its own session, and ends without either.
+    let fake = base.join("harness");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nsleep 297 &\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sleep 298 &\nsleep 3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = env
+        .cmd(None)
+        .current_dir(&repo)
+        .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+        .env("SWITCHBOARD_WORKTREES", &worktrees)
+        .env("SWITCHBOARD_WATCHDOG_SECS", "1")
+        .args(["spawn", "serve it"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // By command line: macOS hides the environment of Apple's binaries.
+    let sleeps = || {
+        let out = Command::new("ps")
+            .args(["ax", "-o", "command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|c| ["sleep 297", "sleep 298"].contains(&c.trim()))
+            .count()
+    };
+    // Kept while the agent works: it may still be using them.
+    assert!(eventually(5, || sleeps() == 2), "the harness did not start");
+    assert!(env.cli(&["status"]).contains("agent-1      active"));
+    // Stopped once its session is over.
+    assert!(eventually(20, || sleeps() == 0), "still running");
+    let log = std::fs::read_to_string(env.home.join("switchboard.log")).unwrap_or_default();
+    assert!(log.contains("that agent-1 left running: sleep 29"), "{log}");
+    let _ = std::fs::remove_dir_all(&base);
+}

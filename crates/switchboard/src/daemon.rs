@@ -77,6 +77,11 @@ struct Shared {
     meter: Mutex<crate::activity::Meter>,
     /// Agents woken and about to resume, with the mail they resume for.
     waking: Mutex<HashMap<String, Vec<Message>>>,
+    /// Processes agents left running after their session ended, and how
+    /// many watchdog passes have seen each.
+    leftovers: Mutex<HashMap<i32, u8>>,
+    /// Processes known to be agents', kept across watchdog passes.
+    owned: Mutex<crate::procs::Owned>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -118,6 +123,8 @@ pub fn run(home: &Path) -> Result<()> {
         launching: Mutex::new(HashMap::new()),
         meter: Mutex::new(crate::activity::Meter::default()),
         waking: Mutex::new(HashMap::new()),
+        leftovers: Mutex::new(HashMap::new()),
+        owned: Mutex::new(crate::procs::Owned::default()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -136,6 +143,7 @@ pub fn run(home: &Path) -> Result<()> {
             loop {
                 thread::sleep(Duration::from_secs(interval));
                 shared.check_processes();
+                shared.stop_leftovers();
                 if pruned.elapsed() >= PRUNE_EVERY {
                     shared.prune(retention);
                     pruned = Instant::now();
@@ -358,6 +366,79 @@ impl Shared {
             }
         }
         self.resume_paused(&agents, now);
+    }
+
+    /// Stop what agents left running once their session is over: dev
+    /// servers, watchers, backgrounded tests. A process is stopped only if
+    /// two passes in a row find it left over, so an agent being started or
+    /// woken has time to record its new session; SIGTERM comes first, then
+    /// SIGKILL a pass later. An agent's processes stay while it is working
+    /// (attached to a terminal included), since it may still use them.
+    fn stop_leftovers(&self) {
+        let Ok(agents) = self.lock().agents() else {
+            return;
+        };
+        let waking: Vec<String> = self
+            .waking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let (me, my_group) = crate::procs::me();
+        // Never the daemon or what it runs itself (git, spawn): it may have
+        // been started from inside an agent and carry its environment.
+        let table: Vec<crate::procs::Row> = crate::procs::table(&self.home)
+            .into_iter()
+            .filter(|r| r.pid != me && r.pgid != my_group)
+            .collect();
+        // Each recorded harness process that is running leads its session's
+        // process group.
+        let sessions: Vec<(String, i32)> = agents
+            .iter()
+            .filter_map(|a| {
+                let pid = i32::try_from(a.pid?).ok()?;
+                table
+                    .iter()
+                    .any(|r| r.pid == pid)
+                    .then(|| (a.name.clone(), pid))
+            })
+            .collect();
+        let mut owned = self.owned.lock().unwrap_or_else(PoisonError::into_inner);
+        let left: Vec<(&crate::procs::Row, String)> = owned
+            .update(&table, &sessions)
+            .into_iter()
+            .filter(|(r, name)| match agents.iter().find(|a| &a.name == name) {
+                Some(a) => {
+                    a.status != AgentStatus::Active
+                        && !waking.contains(name)
+                        // Its session, still finishing after going idle.
+                        && !sessions.iter().any(|(n, g)| n == name && *g == r.pgid)
+                }
+                // Cleaned up: whatever it left is left over too.
+                None => true,
+            })
+            .collect();
+        let mut seen = self
+            .leftovers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|pid, _| left.iter().any(|(r, _)| r.pid == *pid));
+        for (r, agent) in &left {
+            let passes = seen.entry(r.pid).or_insert(0);
+            *passes = passes.saturating_add(1);
+            match *passes {
+                1 => {}
+                2 => {
+                    eprintln!(
+                        "switchboard: stopping pid {} that {agent} left running: {}",
+                        r.pid, r.command
+                    );
+                    crate::procs::signal(r.pid, false);
+                }
+                _ => crate::procs::signal(r.pid, true),
+            }
+        }
     }
 
     /// Whether `agent`'s latest run ended with a successful result.

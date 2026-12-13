@@ -20,6 +20,7 @@ mod notify;
 mod paths;
 mod plan;
 mod plugin;
+mod procs;
 mod reap;
 mod spawn;
 mod tui;
