@@ -126,7 +126,11 @@ pub fn run(home: &Path) -> Result<()> {
     let listener =
         UnixListener::bind(&sock).with_context(|| format!("failed to bind {}", sock.display()))?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
-    eprintln!("switchboard: listening on {}", sock.display());
+    eprintln!(
+        "switchboard: daemon {} listening on {}",
+        std::process::id(),
+        sock.display()
+    );
 
     let repo = paths::main_checkout();
     if let Err(e) = &repo {
