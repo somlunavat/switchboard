@@ -22,6 +22,7 @@ mod plan;
 mod plugin;
 mod procs;
 mod reap;
+mod resources;
 mod spawn;
 mod tui;
 
@@ -507,7 +508,10 @@ fn run(cli: Invocation) -> Result<()> {
             tui::run(&home, &me)
         }
         Cmd::Status => {
-            let status: switchboard_core::model::Status = connect()?.get("status", Value::Null)?;
+            let mut client = connect()?;
+            let status: switchboard_core::model::Status = client.get("status", Value::Null)?;
+            // A daemon from before memory reporting answers with an error.
+            let memory: Value = client.get("memory", Value::Null).unwrap_or(Value::Null);
             let usages: std::collections::HashMap<
                 String,
                 (std::time::SystemTime, activity::Usage),
@@ -527,6 +531,7 @@ fn run(cli: Invocation) -> Result<()> {
                 &status,
                 |agent| usages.get(agent).map(|u| u.1).filter(|u| u.runs > 0),
                 window,
+                &memory,
             );
             Ok(())
         }

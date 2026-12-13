@@ -86,6 +86,11 @@ struct Shared {
     /// Processes agents left running after their session ended, and how
     /// many watchdog passes have seen each.
     leftovers: Mutex<HashMap<i32, u8>>,
+    /// What each agent's processes use: KB and how many, as last measured.
+    memory: Mutex<HashMap<String, (u64, usize)>>,
+    /// Processes stopped for an agent's memory limit, and how many passes
+    /// have seen them still there.
+    over_limit: Mutex<HashMap<i32, u8>>,
     /// Processes known to be agents', kept across watchdog passes.
     owned: Mutex<crate::procs::Owned>,
     /// Open connections, and when the last request arrived.
@@ -147,6 +152,8 @@ pub fn run(home: &Path) -> Result<()> {
         waking: Mutex::new(HashMap::new()),
         leftovers: Mutex::new(HashMap::new()),
         owned: Mutex::new(crate::procs::Owned::default()),
+        memory: Mutex::new(HashMap::new()),
+        over_limit: Mutex::new(HashMap::new()),
         connections: AtomicUsize::new(0),
         last_request: Mutex::new(Instant::now()),
     });
@@ -175,7 +182,7 @@ pub fn run(home: &Path) -> Result<()> {
                     std::process::exit(0);
                 }
                 shared.check_processes();
-                shared.stop_leftovers();
+                shared.watch_processes();
                 if idle_exit > 0 && shared.idle(Duration::from_secs(idle_exit)) {
                     eprintln!(
                         "switchboard: idle for {idle_exit}s; exiting (the next command starts it again)"
@@ -291,6 +298,9 @@ impl Shared {
     }
 
     fn handle(self: &Arc<Self>, req: Request) -> CoreResult<Value> {
+        if req.op == "memory" {
+            return Ok(self.memory_report());
+        }
         if req.op == "wait_mail" {
             let a: WaitArgs = serde_json::from_value(req.args)?;
             return self.wait_mail(&req.agent, a.timeout_secs.min(MAX_WAIT_SECS));
@@ -299,6 +309,22 @@ impl Shared {
         let result = dispatch(&mut store, &req.agent, &req.op, req.args);
         self.after_commit(store);
         result
+    }
+
+    /// What agents' processes use, as last measured, and the machine's
+    /// memory now.
+    fn memory_report(&self) -> Value {
+        let agents: serde_json::Map<String, Value> = self
+            .memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(a, (kb, n))| (a.clone(), json!({ "mb": kb / 1024, "processes": n })))
+            .collect();
+        let machine = crate::resources::memory().map(|m| {
+            json!({ "total_mb": m.total_mb, "available_mb": m.available_mb, "critical": m.critical })
+        });
+        json!({ "agents": agents, "machine": machine })
     }
 
     /// Deliver what a committed change produced: wake mail waiters, push
@@ -425,7 +451,7 @@ impl Shared {
     /// woken has time to record its new session; SIGTERM comes first, then
     /// SIGKILL a pass later. An agent's processes stay while it is working
     /// (attached to a terminal included), since it may still use them.
-    fn stop_leftovers(&self) {
+    fn watch_processes(self: &Arc<Self>) {
         let Ok(agents) = self.lock().agents() else {
             return;
         };
@@ -456,8 +482,10 @@ impl Shared {
             })
             .collect();
         let mut owned = self.owned.lock().unwrap_or_else(PoisonError::into_inner);
-        let left: Vec<(&crate::procs::Row, String)> = owned
-            .update(&table, &sessions)
+        let known = owned.update(&table, &sessions);
+        drop(owned);
+        self.measure_memory(&known, &agents);
+        let left: Vec<(&crate::procs::Row, String)> = known
             .into_iter()
             .filter(|(r, name)| match agents.iter().find(|a| &a.name == name) {
                 Some(a) => {
@@ -490,6 +518,106 @@ impl Shared {
                 _ => crate::procs::signal(r.pid, true),
             }
         }
+    }
+
+    /// Record what each agent's processes use, and enforce
+    /// `[resources] agent_memory_mb`: past it, the biggest of the agent's
+    /// processes other than its harness gets SIGTERM, and SIGKILL a pass
+    /// later if the agent is still over; the agent and the human are told.
+    fn measure_memory(self: &Arc<Self>, known: &[(&crate::procs::Row, String)], agents: &[Agent]) {
+        let mut use_by: HashMap<String, Vec<(&crate::procs::Row, u64)>> = HashMap::new();
+        for (r, agent) in known {
+            let kb = crate::resources::process_kb(r.pid, r.rss_kb);
+            use_by.entry(agent.clone()).or_default().push((r, kb));
+        }
+        *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = use_by
+            .iter()
+            .map(|(a, ps)| (a.clone(), (ps.iter().map(|(_, kb)| kb).sum(), ps.len())))
+            .collect();
+        let limit = self
+            .repo
+            .as_ref()
+            .and_then(|r| Config::load(r).ok())
+            .and_then(|c| c.resources.agent_memory_mb);
+        let mut over = self
+            .over_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(limit_mb) = limit else {
+            over.clear();
+            return;
+        };
+        let mut stopping = HashMap::new();
+        for (agent, ps) in &use_by {
+            let total_kb: u64 = ps.iter().map(|(_, kb)| kb).sum();
+            if total_kb <= limit_mb * 1024 {
+                continue;
+            }
+            let harness = agents.iter().find(|a| &a.name == agent).and_then(|a| a.pid);
+            // The biggest process that is neither the agent itself nor
+            // switchboard's own (its MCP server, hooks).
+            let Some((r, kb)) = ps
+                .iter()
+                .filter(|(r, _)| {
+                    Some(i64::from(r.pid)) != harness
+                        && !r
+                            .command
+                            .split(' ')
+                            .next()
+                            .unwrap_or("")
+                            .ends_with("switchboard")
+                })
+                .max_by_key(|(_, kb)| *kb)
+            else {
+                continue;
+            };
+            let passes = over.get(&r.pid).copied().unwrap_or(0).saturating_add(1);
+            stopping.insert(r.pid, passes);
+            if passes > 1 {
+                crate::procs::signal(r.pid, true);
+                continue;
+            }
+            eprintln!(
+                "switchboard: {agent} uses {} MB, over its {limit_mb} MB limit; stopping pid {} ({} MB): {}",
+                total_kb / 1024,
+                r.pid,
+                kb / 1024,
+                r.command
+            );
+            crate::procs::signal(r.pid, false);
+            let command: String = r
+                .command
+                .split(" SWITCHBOARD_")
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
+            let body = format!(
+                "Everything {agent} runs used {} MB together, over this project's limit of \
+                 {limit_mb} MB per agent ([resources] agent_memory_mb in .switchboard.toml). \
+                 switchboard stopped its biggest process, pid {} using {} MB: `{command}`. \
+                 Run it again with less memory, for example fewer parallel jobs or test workers.",
+                total_kb / 1024,
+                r.pid,
+                kb / 1024,
+            );
+            let mut store = self.lock();
+            for to in [agent.as_str(), HUMAN] {
+                let notice = SendArgs {
+                    to: to.to_owned(),
+                    subject: format!("stopped a process of {agent}: over its memory limit"),
+                    body: body.clone(),
+                    kind: Kind::Blocked,
+                    ..Default::default()
+                };
+                if let Err(e) = store.send(SYSTEM, notice) {
+                    eprintln!("switchboard: could not report it: {e}");
+                }
+            }
+            self.after_commit(store);
+        }
+        *over = stopping;
     }
 
     /// Whether nothing needs the daemon: no connection or request for
