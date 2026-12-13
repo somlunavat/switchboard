@@ -60,6 +60,22 @@ pub struct Config {
     pub plan_model: Option<String>,
     pub locks: Locks,
     pub budget: Budget,
+    pub resources: Resources,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Resources {
+    /// Memory, in MB, everything one agent runs may use together; past it
+    /// the biggest of its processes (never the agent itself) is stopped.
+    /// Default: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_memory_mb: Option<u64>,
+    /// No new agent starts while less memory than this, in MB, is
+    /// available. Default 1024; 0 turns the check off, except under
+    /// critical memory pressure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +186,9 @@ impl Config {
         if let Some(t) = c.budget.per_agent_tokens {
             anyhow::ensure!(t > 0, "budget.per_agent_tokens must be positive");
         }
+        if let Some(m) = c.resources.agent_memory_mb {
+            anyhow::ensure!(m > 0, "resources.agent_memory_mb must be positive");
+        }
         Ok(c)
     }
 
@@ -223,7 +242,30 @@ impl Config {
             Some(b) => s.push_str(&format!("per_agent_usd = {b}\n")),
             None => s.push_str("# per_agent_usd = 5.0\n"),
         }
+        s.push_str(
+            "\n[resources]\n# Memory in MB everything one agent runs may use together; past it the\n\
+             # biggest of its processes is stopped and the agent told. Default: no limit.\n",
+        );
+        match self.resources.agent_memory_mb {
+            Some(m) => s.push_str(&format!("agent_memory_mb = {m}\n")),
+            None => s.push_str("# agent_memory_mb = 4096\n"),
+        }
+        s.push_str("# No new agent starts while less memory than this (MB) is available.\n");
+        match self.resources.min_free_mb {
+            Some(m) => s.push_str(&format!("min_free_mb = {m}\n")),
+            None => s.push_str(&format!(
+                "# min_free_mb = {}\n",
+                crate::resources::DEFAULT_MIN_FREE_MB
+            )),
+        }
         s
+    }
+
+    /// Available memory, in MB, below which no new agent starts.
+    pub fn min_free_mb(&self) -> u64 {
+        self.resources
+            .min_free_mb
+            .unwrap_or(crate::resources::DEFAULT_MIN_FREE_MB)
     }
 }
 
@@ -272,6 +314,7 @@ mod tests {
         assert!(Config::parse("max_agent = 3").is_err(), "unknown key");
         assert!(Config::parse("max_agents = 0").is_err());
         assert!(Config::parse("[budget]\nper_agent_usd = -1").is_err());
+        assert!(Config::parse("[resources]\nagent_memory_mb = 0").is_err());
         assert!(Config::parse("model = \"\"").is_err());
         assert!(Config::parse("plan_model = \"claude opus\"").is_err());
     }
@@ -286,6 +329,10 @@ mod tests {
             budget: Budget {
                 per_agent_usd: Some(2.5),
                 per_agent_tokens: Some(2_000_000),
+            },
+            resources: Resources {
+                agent_memory_mb: Some(4096),
+                min_free_mb: Some(0),
             },
             ..Config::default()
         };

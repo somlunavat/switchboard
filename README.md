@@ -323,3 +323,34 @@ daemon marks the agent `failed`. It then releases the agent's locks, reopens
 its tasks and sends you a `failed` message, which reaches ntfy too. It checks
 every 15 seconds (`SWITCHBOARD_WATCHDOG_SECS`). Agents switchboard didn't
 start, such as MCP-only harnesses, are never failed this way.
+
+## Memory
+
+`status` shows the memory each agent uses, counting everything it runs,
+and how much the machine has available. On macOS that is each process's
+own footprint, as Activity Monitor shows it; elsewhere its resident size.
+A Claude Code agent itself uses around 55 MB on macOS; builds, test runners
+and dev servers are what grow.
+
+```toml
+[resources]
+agent_memory_mb = 4096   # what one agent may run at once, in MB
+```
+
+With `agent_memory_mb` set, an agent whose processes together go past it
+loses the biggest of them (never the agent itself or switchboard's own):
+SIGTERM, then SIGKILL 15 seconds later if it is still over. The agent and
+you get a `blocked` message naming the process, so the agent can run it
+again with fewer jobs or workers. There is no limit by default.
+
+New agents also wait for room. The scheduler starts none while the system
+reports critical memory pressure, or while less than `min_free_mb` is
+available (1024 MB by default; `0` leaves only the pressure check). You get
+one message when agents start waiting and one when they go on; queued tasks
+start on their own once memory frees up. macOS's "warn" pressure level is
+common on a busy laptop that is coping, so it does not hold agents back.
+
+```toml
+[resources]
+min_free_mb = 2048
+```

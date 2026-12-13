@@ -2277,3 +2277,125 @@ fn the_daemon_exits_when_idle_or_when_its_state_is_removed() {
         "running after its state was removed"
     );
 }
+
+/// A repository at `<home>.repo/repo` with `config` as its
+/// `.switchboard.toml`, and a harness script; returns (repo, worktrees,
+/// harness).
+fn repo_with(env: &Env, config: &str, harness: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let base = env.home.with_extension("repo");
+    let (repo, worktrees) = (base.join("repo"), base.join("worktrees"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".switchboard.toml"), config).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let ok = Command::new("git")
+            .args(args)
+            .envs(GIT_IDENTITY)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    let fake = base.join("harness");
+    std::fs::write(&fake, harness).unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    (repo, worktrees, fake)
+}
+
+#[test]
+fn an_agent_over_its_memory_limit_loses_its_biggest_process() {
+    let env = Env::new("memory-limit");
+    // The agent runs something that holds 300 MB, then keeps working.
+    let (repo, worktrees, fake) = repo_with(
+        &env,
+        "[resources]\nagent_memory_mb = 100\n",
+        "#!/bin/sh\npython3 -c \"import time; b = b'x' * (300 << 20); time.sleep(120)\"\nsleep 30\n",
+    );
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["spawn", "crunch numbers"]);
+    let hog = || {
+        let out = Command::new("ps")
+            .args(["ax", "-o", "command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|c| c.contains("b'x' * (300 << 20)"))
+    };
+    assert!(eventually(5, hog), "the harness did not start");
+    assert!(eventually(20, || !hog()), "still running past the limit");
+    let mail = run(&["mail"]);
+    assert!(mail.contains("over its memory limit"), "{mail}");
+    // The agent itself keeps working.
+    let status = run(&["status"]);
+    assert!(status.contains("agent-1      active"), "{status}");
+    assert!(status.contains("memory      "), "{status}");
+    let _ = std::fs::remove_dir_all(env.home.with_extension("repo"));
+}
+
+#[test]
+fn no_agent_starts_while_memory_is_low() {
+    let env = Env::new("memory-floor");
+    // A floor no machine meets.
+    let (repo, worktrees, fake) = repo_with(
+        &env,
+        "[resources]\nmin_free_mb = 100000000\n",
+        "#!/bin/sh\nsleep 30\n",
+    );
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_SCHEDULE_SECS", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["task", "add", "build it"]);
+    run(&["task", "queue", "1"]);
+    assert!(
+        eventually(10, || run(&["mail"])
+            .contains("agents waiting: memory is low")),
+        "{}",
+        run(&["mail"])
+    );
+    assert!(!run(&["status"]).contains("agent-1"), "started anyway");
+    // Lower the floor: the task starts, and the human hears so.
+    std::fs::write(
+        repo.join(".switchboard.toml"),
+        "[resources]\nmin_free_mb = 0\n",
+    )
+    .unwrap();
+    assert!(eventually(10, || run(&["status"]).contains("agent-1      active")));
+    assert!(run(&["mail"]).contains("memory freed up"));
+    let _ = std::fs::remove_dir_all(env.home.with_extension("repo"));
+}

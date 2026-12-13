@@ -23,6 +23,8 @@ pub struct Row {
     pub pid: i32,
     pub ppid: i32,
     pub pgid: i32,
+    /// Resident memory as `ps` reports it, in KB.
+    pub rss_kb: u64,
     /// When it started, as `ps` prints it: with the pid, its identity.
     pub started: String,
     /// (agent, worktree) from its environment, if it is this daemon's.
@@ -36,7 +38,7 @@ pub struct Row {
 pub fn table(home: &Path) -> Vec<Row> {
     // BSD `e` (no dash) appends each process's environment to its command.
     let Ok(out) = Command::new("ps")
-        .args(["axeww", "-o", "pid=,ppid=,pgid=,lstart=,command="])
+        .args(["axeww", "-o", "pid=,ppid=,pgid=,rss=,lstart=,command="])
         .output()
     else {
         return Vec::new();
@@ -60,6 +62,7 @@ fn parse(ps: &str, home: &str) -> Vec<Row> {
             let pid = field()?.parse().ok()?;
             let ppid = field()?.parse().ok()?;
             let pgid = field()?.parse().ok()?;
+            let rss_kb = field()?.parse().ok()?;
             // lstart: "Sun Dec 13 14:02:11 2026".
             let started = (0..5)
                 .map(|_| field())
@@ -87,6 +90,7 @@ fn parse(ps: &str, home: &str) -> Vec<Row> {
                 pid,
                 ppid,
                 pgid,
+                rss_kb,
                 started,
                 tag,
                 command: command.chars().take(80).collect(),
@@ -181,7 +185,9 @@ mod tests {
 
     fn ps(rows: &[(i32, i32, i32, &str)]) -> String {
         rows.iter()
-            .map(|(pid, ppid, pgid, cmd)| format!("{pid:>5} {ppid:>5} {pgid:>5} {T} {cmd}\n"))
+            .map(|(pid, ppid, pgid, cmd)| {
+                format!("{pid:>5} {ppid:>5} {pgid:>5} {:>6} {T} {cmd}\n", 1000)
+            })
             .collect()
     }
 
@@ -218,7 +224,7 @@ mod tests {
             "/h",
         );
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0].started, T);
+        assert_eq!((rows[0].rss_kb, rows[0].started.as_str()), (1000, T));
         assert_eq!(rows[0].tag, Some(("agent-1".into(), "/w/a1".into())));
         assert!(rows[1..].iter().all(|r| r.tag.is_none()));
     }

@@ -140,27 +140,48 @@ pub fn print_leases(leases: &[Lease]) {
     }
 }
 
+/// The machine's memory as the daemon reports it, e.g. "3.4 GB available
+/// of 16 GB".
+fn memory_line(m: &serde_json::Value) -> Option<String> {
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    let (total, available) = (m["total_mb"].as_u64()?, m["available_mb"].as_u64()?);
+    let mut line = format!("{} available of {}", gb(available), gb(total));
+    if m["critical"].as_bool() == Some(true) {
+        line.push_str("; critical pressure, no new agents start");
+    }
+    Some(line)
+}
+
 /// `usage` gives what an agent has used, when it has run; `window` is the
 /// plan's usage window, when known.
 pub fn print_status(
     s: &Status,
     usage: impl Fn(&str) -> Option<crate::activity::Usage>,
     window: Option<String>,
+    memory: &serde_json::Value,
 ) {
     if let Some(w) = window {
-        println!("plan usage  {w}\n");
+        println!("plan usage  {w}");
     }
+    if let Some(line) = memory_line(&memory["machine"]) {
+        println!("memory      {line}");
+    }
+    println!();
     println!("agents");
     if s.agents.is_empty() {
         println!("  none");
     }
     for a in &s.agents {
+        let mem = memory["agents"][&a.name]["mb"]
+            .as_u64()
+            .map_or(String::new(), |mb| format!("{mb} MB"));
         println!(
-            "  {:<12} {:<7} {:<24} {:>16}  seen {}",
+            "  {:<12} {:<7} {:<24} {:>16} {:>8}  seen {}",
             a.name,
             a.state(),
             a.branch.as_deref().unwrap_or("-"),
             usage(&a.name).map_or(String::new(), |u| crate::activity::usage_cell(&u)),
+            mem,
             ago(s.now, a.last_seen_at)
         );
         if let Some(t) = a.paused_until {
