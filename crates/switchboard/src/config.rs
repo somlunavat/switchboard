@@ -71,6 +71,11 @@ pub struct Resources {
     /// Default: no limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_memory_mb: Option<u64>,
+    /// No new agent starts while less memory than this, in MB, is
+    /// available. Default 1024; 0 turns the check off, except under
+    /// critical memory pressure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,7 +250,22 @@ impl Config {
             Some(m) => s.push_str(&format!("agent_memory_mb = {m}\n")),
             None => s.push_str("# agent_memory_mb = 4096\n"),
         }
+        s.push_str("# No new agent starts while less memory than this (MB) is available.\n");
+        match self.resources.min_free_mb {
+            Some(m) => s.push_str(&format!("min_free_mb = {m}\n")),
+            None => s.push_str(&format!(
+                "# min_free_mb = {}\n",
+                crate::resources::DEFAULT_MIN_FREE_MB
+            )),
+        }
         s
+    }
+
+    /// Available memory, in MB, below which no new agent starts.
+    pub fn min_free_mb(&self) -> u64 {
+        self.resources
+            .min_free_mb
+            .unwrap_or(crate::resources::DEFAULT_MIN_FREE_MB)
     }
 }
 
@@ -312,6 +332,7 @@ mod tests {
             },
             resources: Resources {
                 agent_memory_mb: Some(4096),
+                min_free_mb: Some(0),
             },
             ..Config::default()
         };

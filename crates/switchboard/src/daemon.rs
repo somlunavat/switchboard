@@ -91,6 +91,8 @@ struct Shared {
     /// Processes stopped for an agent's memory limit, and how many passes
     /// have seen them still there.
     over_limit: Mutex<HashMap<i32, u8>>,
+    /// Whether the scheduler is holding agents back for lack of memory.
+    memory_held: Mutex<bool>,
     /// Processes known to be agents', kept across watchdog passes.
     owned: Mutex<crate::procs::Owned>,
     /// Open connections, and when the last request arrived.
@@ -154,6 +156,7 @@ pub fn run(home: &Path) -> Result<()> {
         owned: Mutex::new(crate::procs::Owned::default()),
         memory: Mutex::new(HashMap::new()),
         over_limit: Mutex::new(HashMap::new()),
+        memory_held: Mutex::new(false),
         connections: AtomicUsize::new(0),
         last_request: Mutex::new(Instant::now()),
     });
@@ -806,6 +809,9 @@ impl Shared {
             .filter(|id| !launching.contains_key(id))
             .take(slots)
             .collect();
+        if !start.is_empty() && !self.room_for_agents(&config) {
+            return;
+        }
         for (i, id) in start.into_iter().enumerate() {
             launching.insert(id, Instant::now());
             let shared = self.clone();
@@ -815,6 +821,48 @@ impl Shared {
                 shared.start(&repo, id);
             });
         }
+    }
+
+    /// Whether there is memory for another agent. While there is not, the
+    /// human hears once why agents wait, and once more when they go on.
+    fn room_for_agents(self: &Arc<Self>, config: &Config) -> bool {
+        let why = crate::resources::memory().and_then(|m| m.too_low(config.min_free_mb()));
+        let mut held = self
+            .memory_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if why.is_some() == *held {
+            return why.is_none();
+        }
+        *held = why.is_some();
+        let (subject, body) = match &why {
+            Some(why) => (
+                "agents waiting: memory is low".to_owned(),
+                format!(
+                    "No new agent starts while {why}. Queued tasks start on their own once \
+                     memory frees up. `[resources] min_free_mb` in .switchboard.toml sets \
+                     the floor."
+                ),
+            ),
+            None => (
+                "memory freed up: agents starting again".to_owned(),
+                "Queued tasks are starting again.".to_owned(),
+            ),
+        };
+        eprintln!("switchboard: {subject}");
+        let mut store = self.lock();
+        let notice = SendArgs {
+            to: HUMAN.to_owned(),
+            subject,
+            body,
+            kind: Kind::Info,
+            ..Default::default()
+        };
+        if let Err(e) = store.send(SYSTEM, notice) {
+            eprintln!("switchboard: could not report it: {e}");
+        }
+        self.after_commit(store);
+        why.is_none()
     }
 
     /// `ready` without tasks whose agents keep failing: those go off the

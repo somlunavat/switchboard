@@ -2353,3 +2353,49 @@ fn an_agent_over_its_memory_limit_loses_its_biggest_process() {
     assert!(status.contains("memory      "), "{status}");
     let _ = std::fs::remove_dir_all(env.home.with_extension("repo"));
 }
+
+#[test]
+fn no_agent_starts_while_memory_is_low() {
+    let env = Env::new("memory-floor");
+    // A floor no machine meets.
+    let (repo, worktrees, fake) = repo_with(
+        &env,
+        "[resources]\nmin_free_mb = 100000000\n",
+        "#!/bin/sh\nsleep 30\n",
+    );
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd(None)
+            .current_dir(&repo)
+            .env("SWITCHBOARD_CLAUDE_BIN", &fake)
+            .env("SWITCHBOARD_WORKTREES", &worktrees)
+            .env("SWITCHBOARD_SCHEDULE_SECS", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["task", "add", "build it"]);
+    run(&["task", "queue", "1"]);
+    assert!(
+        eventually(10, || run(&["mail"])
+            .contains("agents waiting: memory is low")),
+        "{}",
+        run(&["mail"])
+    );
+    assert!(!run(&["status"]).contains("agent-1"), "started anyway");
+    // Lower the floor: the task starts, and the human hears so.
+    std::fs::write(
+        repo.join(".switchboard.toml"),
+        "[resources]\nmin_free_mb = 0\n",
+    )
+    .unwrap();
+    assert!(eventually(10, || run(&["status"]).contains("agent-1      active")));
+    assert!(run(&["mail"]).contains("memory freed up"));
+    let _ = std::fs::remove_dir_all(env.home.with_extension("repo"));
+}

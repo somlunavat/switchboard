@@ -1,6 +1,11 @@
-//! The machine's memory, and a process's own, for per-agent limits.
+//! The machine's memory, so the scheduler starts agents only when there is
+//! room for them, and a process's own memory, for per-agent limits.
 
 use std::process::Command;
+
+/// Available memory below which no new agent starts, unless
+/// `[resources] min_free_mb` says otherwise.
+pub const DEFAULT_MIN_FREE_MB: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
@@ -10,6 +15,25 @@ pub struct Memory {
     pub available_mb: u64,
     /// The system itself reports memory as critically short.
     pub critical: bool,
+}
+
+impl Memory {
+    /// Why a new agent should wait, or None if there is room for one.
+    pub fn too_low(&self, min_free_mb: u64) -> Option<String> {
+        if self.critical {
+            Some(format!(
+                "the system reports critical memory pressure ({} MB available)",
+                self.available_mb
+            ))
+        } else if self.available_mb < min_free_mb {
+            Some(format!(
+                "{} MB of memory available, under the {min_free_mb} MB floor",
+                self.available_mb
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// The machine's memory now, or None where it cannot be read.
@@ -166,6 +190,22 @@ mod tests {
                     Pages speculative:                           0.\n\
                     Pages purgeable:                            24.\n";
         assert_eq!(vm_stat_available_mb(text), Some(1000));
+    }
+
+    #[test]
+    fn explains_why_agents_wait() {
+        let m = Memory {
+            total_mb: 16000,
+            available_mb: 900,
+            critical: false,
+        };
+        assert!(m.too_low(1024).unwrap().contains("900 MB"));
+        assert_eq!(m.too_low(512), None);
+        let c = Memory {
+            critical: true,
+            ..m
+        };
+        assert!(c.too_low(0).unwrap().contains("critical"));
     }
 
     #[test]
