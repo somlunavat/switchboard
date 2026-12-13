@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -56,6 +57,11 @@ const START_STAGGER: Duration = Duration::from_secs(5);
 /// do not all start at the same moment.
 const RESUME_STAGGER: Duration = Duration::from_secs(5);
 
+/// With no agent working and no request for this long, the daemon exits;
+/// the next command starts it again. `SWITCHBOARD_IDLE_EXIT_SECS=0` keeps
+/// it running.
+const DEFAULT_IDLE_EXIT_SECS: u64 = 15 * 60;
+
 /// How often agents' branches are checked against each other;
 /// `SWITCHBOARD_CONFLICT_SECS=0` turns it off.
 const DEFAULT_CONFLICT_SECS: u64 = 60;
@@ -82,6 +88,9 @@ struct Shared {
     leftovers: Mutex<HashMap<i32, u8>>,
     /// Processes known to be agents', kept across watchdog passes.
     owned: Mutex<crate::procs::Owned>,
+    /// Open connections, and when the last request arrived.
+    connections: AtomicUsize,
+    last_request: Mutex<Instant>,
 }
 
 /// Run the daemon in the foreground. Returns immediately if another daemon
@@ -90,16 +99,25 @@ pub fn run(home: &Path) -> Result<()> {
     fs::create_dir_all(home)?;
     fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
     let lock = File::create(home.join("switchboard.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            eprintln!(
-                "switchboard: a daemon is already running for {}",
-                home.display()
-            );
-            return Ok(());
+    // A daemon that is exiting removes its socket first: wait for its lock
+    // rather than leave the client that started this one with no daemon.
+    let mut tries = 0;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if tries < 30 && !paths::socket(home).exists() => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => {
+                eprintln!(
+                    "switchboard: a daemon is already running for {}",
+                    home.display()
+                );
+                return Ok(());
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        Err(TryLockError::Error(e)) => return Err(e.into()),
     }
 
     let store = Store::open(&home.join("switchboard.db")).context("failed to open the database")?;
@@ -125,6 +143,8 @@ pub fn run(home: &Path) -> Result<()> {
         waking: Mutex::new(HashMap::new()),
         leftovers: Mutex::new(HashMap::new()),
         owned: Mutex::new(crate::procs::Owned::default()),
+        connections: AtomicUsize::new(0),
+        last_request: Mutex::new(Instant::now()),
     });
     let interval = std::env::var("SWITCHBOARD_WATCHDOG_SECS")
         .ok()
@@ -135,6 +155,10 @@ pub fn run(home: &Path) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RETENTION_DAYS);
+    let idle_exit = std::env::var("SWITCHBOARD_IDLE_EXIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_IDLE_EXIT_SECS);
     shared.prune(retention);
     {
         let shared = shared.clone();
@@ -142,8 +166,19 @@ pub fn run(home: &Path) -> Result<()> {
             let mut pruned = Instant::now();
             loop {
                 thread::sleep(Duration::from_secs(interval));
+                if !shared.home.exists() {
+                    eprintln!("switchboard: {} is gone; exiting", shared.home.display());
+                    std::process::exit(0);
+                }
                 shared.check_processes();
                 shared.stop_leftovers();
+                if idle_exit > 0 && shared.idle(Duration::from_secs(idle_exit)) {
+                    eprintln!(
+                        "switchboard: idle for {idle_exit}s; exiting (the next command starts it again)"
+                    );
+                    let _ = fs::remove_file(paths::socket(&shared.home));
+                    std::process::exit(0);
+                }
                 if pruned.elapsed() >= PRUNE_EVERY {
                     shared.prune(retention);
                     pruned = Instant::now();
@@ -201,6 +236,14 @@ pub fn run(home: &Path) -> Result<()> {
 }
 
 fn serve(shared: &Arc<Shared>, stream: UnixStream) -> Result<()> {
+    struct Open<'a>(&'a AtomicUsize);
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    shared.connections.fetch_add(1, Ordering::SeqCst);
+    let _open = Open(&shared.connections);
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     for line in reader.lines() {
@@ -208,6 +251,10 @@ fn serve(shared: &Arc<Shared>, stream: UnixStream) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
+        *shared
+            .last_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
         let resp: Response = match serde_json::from_str::<Request>(&line) {
             Ok(req) if req.op == "shutdown" => {
                 writeln!(writer, "{}", json!({ "ok": true }))?;
@@ -439,6 +486,36 @@ impl Shared {
                 _ => crate::procs::signal(r.pid, true),
             }
         }
+    }
+
+    /// Whether nothing needs the daemon: no connection or request for
+    /// `after`, no agent working or paused, none about to start or wake, no
+    /// queued task ready to start and no leftover process still to stop.
+    fn idle(&self, after: Duration) -> bool {
+        let quiet = self.connections.load(Ordering::SeqCst) == 0
+            && self
+                .last_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .elapsed()
+                >= after;
+        fn empty<K, V>(m: &Mutex<HashMap<K, V>>) -> bool {
+            m.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+        }
+        if !quiet || !empty(&self.waking) || !empty(&self.launching) || !empty(&self.leftovers) {
+            return false;
+        }
+        let store = self.lock();
+        let Ok(agents) = store.agents() else {
+            return false;
+        };
+        if agents
+            .iter()
+            .any(|a| a.status == AgentStatus::Active || a.paused_until.is_some())
+        {
+            return false;
+        }
+        self.repo.is_none() || store.queued_ready().is_ok_and(|r| r.is_empty())
     }
 
     /// Whether `agent`'s latest run ended with a successful result.

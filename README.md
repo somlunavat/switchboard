@@ -50,7 +50,10 @@ per_agent_tokens = 5000000   # or per_agent_usd = 5.0
 still use another: `switchboard spawn 3 -- --model opus`. `doctor` shows
 which model agents and plan will use, and where that comes from.
 
-Any command starts the daemon on demand. State lives
+Any command starts the daemon on demand, and it exits on its own after 15
+minutes with no agent working and no command
+(`SWITCHBOARD_IDLE_EXIT_SECS`; `0` keeps it running), or as soon as its state
+directory is deleted. State lives
 in `.git/switchboard/` of the repository you run it in, and every worktree of
 that repository shares it.
 

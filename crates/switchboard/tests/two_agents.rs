@@ -2141,6 +2141,33 @@ fn agents_and_plan_use_the_configured_models() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Processes (pid, command with environment) whose environment names this
+/// test's state dir.
+fn processes_of(env: &Env) -> Vec<(i32, String)> {
+    let name = env.home.file_name().unwrap().to_string_lossy().into_owned();
+    let out = Command::new("ps")
+        .args(["axeww", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| {
+            l.split(' ')
+                .any(|w| w.starts_with("SWITCHBOARD_HOME=") && w.ends_with(&name))
+        })
+        .filter_map(|l| {
+            let (pid, rest) = l.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, rest.to_owned()))
+        })
+        .collect()
+}
+
+fn daemon_running(env: &Env) -> bool {
+    processes_of(env)
+        .iter()
+        .any(|(_, c)| c.starts_with(&format!("{BIN} daemon")))
+}
+
 /// Polls `check` for up to `secs` seconds.
 fn eventually(secs: u64, mut check: impl FnMut() -> bool) -> bool {
     for _ in 0..secs * 4 {
@@ -2214,4 +2241,39 @@ fn what_an_agent_leaves_running_is_stopped_after_its_session() {
     let log = std::fs::read_to_string(env.home.join("switchboard.log")).unwrap_or_default();
     assert!(log.contains("that agent-1 left running: sleep 29"), "{log}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_daemon_exits_when_idle_or_when_its_state_is_removed() {
+    let env = Env::new("idle-exit");
+    let start = |idle: &str| {
+        let out = env
+            .cmd(None)
+            .env("SWITCHBOARD_WATCHDOG_SECS", "1")
+            .env("SWITCHBOARD_IDLE_EXIT_SECS", idle)
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    start("2");
+    assert!(daemon_running(&env));
+    assert!(
+        eventually(10, || !daemon_running(&env)),
+        "still running after idling"
+    );
+    // The next command starts it again.
+    start("0");
+    assert!(daemon_running(&env));
+    thread::sleep(Duration::from_secs(3));
+    assert!(daemon_running(&env), "exited with idle exit off");
+    std::fs::remove_dir_all(&env.home).unwrap();
+    assert!(
+        eventually(10, || !daemon_running(&env)),
+        "running after its state was removed"
+    );
 }
